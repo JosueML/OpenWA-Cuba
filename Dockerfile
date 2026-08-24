@@ -88,7 +88,8 @@ ARG TARGETARCH
 # release image scan. It is the Debian package rather than a bundled static build precisely so that
 # codec CVEs arrive through the same security stream as everything else here.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    $([ "$TARGETARCH" = arm64 ] && echo "chromium chromium-sandbox") \
+    chromium \
+    chromium-sandbox \
     fonts-liberation \
     libappindicator3-1 \
     libasound2 \
@@ -214,16 +215,8 @@ RUN npm install -g npm@12.0.2 && npm cache clean --force
 # amd64: download Chrome for Testing via Puppeteer and symlink it.
 # arm64: use Debian's chromium installed above (CfT has no linux-arm64 build).
 # test -n guards against a future path mismatch failing loudly instead of shipping a broken image.
-RUN if [ "$TARGETARCH" = arm64 ]; then \
-        ln -s /usr/bin/chromium /usr/local/bin/puppeteer-chrome; \
-    else \
-        mkdir -p /opt/puppeteer && \
-        PUPPETEER_CACHE_DIR=/opt/puppeteer ./node_modules/.bin/puppeteer browsers install 'chrome@146.0.7680.31' && \
-        chown -R openwa:openwa /opt/puppeteer && \
-        chrome_path=$(find /opt/puppeteer/chrome/linux*/chrome-linux64/chrome | head -n 1) && \
-        test -n "$chrome_path" && \
-        ln -s "$chrome_path" /usr/local/bin/puppeteer-chrome; \
-    fi
+# Usar Chromium del sistema para ambas arquitecturas (evita descargar de Google)
+RUN ln -s /usr/bin/chromium /usr/local/bin/puppeteer-chrome
 ENV PUPPETEER_EXECUTABLE_PATH=/usr/local/bin/puppeteer-chrome
 
 # Copy built application from builder stage
