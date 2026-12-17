@@ -1,4 +1,5 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
+import { dropIndexIfExists } from '../pg-schema-ddl';
 
 /**
  * Partial index on `messages.mediaPath`, backing the chat-media orphan sweep's per-chunk
@@ -16,11 +17,9 @@ export class AddMessageMediaPathIndex1786100000000 implements MigrationInterface
   name = 'AddMessageMediaPathIndex1786100000000';
 
   public async up(queryRunner: QueryRunner): Promise<void> {
-    // The data pool boots with a runtime statement_timeout (default 30s). On an upgrade where this
-    // is the only pending migration, MigrationExecutor wraps it in its OWN transaction, so no
-    // earlier migration's SET LOCAL is in effect and a CREATE INDEX over a large messages table is
-    // cancelled at the timeout, aborting the ledger-advancing transaction and crash-looping the
-    // boot retries. Lift it for this transaction only, exactly like AddMessagesCreatedAtIndex.
+    // Boot and CLI migrations run on a pool without the runtime statement_timeout (pg-boot-migrations.ts),
+    // and MigrationExecutor wraps a lone pending migration in its own transaction, so lift any role- or
+    // database-level default for this transaction only, exactly like AddMessagesCreatedAtIndex.
     if (queryRunner.dataSource.options.type === 'postgres') {
       await queryRunner.query('SET LOCAL statement_timeout = 0');
     }
@@ -30,6 +29,6 @@ export class AddMessageMediaPathIndex1786100000000 implements MigrationInterface
   }
 
   public async down(queryRunner: QueryRunner): Promise<void> {
-    await queryRunner.query(`DROP INDEX IF EXISTS "IDX_messages_mediaPath"`);
+    await dropIndexIfExists(queryRunner, 'IDX_messages_mediaPath');
   }
 }

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Plus, Copy, Check, RefreshCw, Pencil, Trash2, Loader2, Power, AlertTriangle } from 'lucide-react';
 import type { InstanceView, MintedInstance } from '../services/api';
@@ -9,7 +9,8 @@ import {
   useUpdateInstanceMutation,
   useDeleteInstanceMutation,
 } from '../hooks/queries';
-import { isValidInstanceId, isValidInstanceSecret, parseInstanceConfig } from '../utils/instanceForm';
+import { isValidInstanceId, isValidInstanceSecret, parseEditScope, parseInstanceConfig } from '../utils/instanceForm';
+import { captionLength } from '../utils/bulkMedia';
 import { copyToClipboard } from '../utils/clipboard';
 import { Modal } from './Modal';
 import { useToast } from '../hooks/useToast';
@@ -17,13 +18,20 @@ import './PluginInstances.css';
 
 const emptyForm = { instanceId: '', sessionScope: '', verifyToken: '', secret: '', config: '' };
 
-export function PluginInstances({ pluginId }: { pluginId: string }) {
+export function PluginInstances({
+  pluginId,
+  onBusyDelta,
+}: {
+  pluginId: string;
+  onBusyDelta?: (delta: number) => void;
+}) {
   const { t } = useTranslation();
   const toast = useToast();
   const { data: instances = [], isLoading, isError } = usePluginInstancesQuery(pluginId, true);
   const createM = useCreateInstanceMutation(pluginId);
   const regenM = useRegenerateInstanceSecretMutation(pluginId);
-  const updateM = useUpdateInstanceMutation(pluginId);
+  const toggleM = useUpdateInstanceMutation(pluginId);
+  const editM = useUpdateInstanceMutation(pluginId);
   const deleteM = useDeleteInstanceMutation(pluginId);
 
   const [showForm, setShowForm] = useState(false);
@@ -37,20 +45,65 @@ export function PluginInstances({ pluginId }: { pluginId: string }) {
   const [confirm, setConfirm] = useState<{ type: 'delete' | 'regenerate'; inst: InstanceView } | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
 
+  const createPendingRef = useRef(false);
+  const togglePendingRef = useRef(false);
+  const editPendingRef = useRef(false);
+  const confirmPendingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const onBusyDeltaRef = useRef(onBusyDelta);
+  const busyReportedRef = useRef(0);
+
+  useEffect(() => {
+    onBusyDeltaRef.current = onBusyDelta;
+  }, [onBusyDelta]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (busyReportedRef.current > 0) {
+        const pending = busyReportedRef.current;
+        busyReportedRef.current = 0;
+        for (let i = 0; i < pending; i += 1) {
+          onBusyDeltaRef.current?.(-1);
+        }
+      }
+    };
+  }, []);
+
+  const beginBusy = () => {
+    busyReportedRef.current += 1;
+    onBusyDeltaRef.current?.(1);
+  };
+
+  const endBusy = () => {
+    if (busyReportedRef.current <= 0) return;
+    busyReportedRef.current -= 1;
+    onBusyDeltaRef.current?.(-1);
+  };
+
+  const isAnyRefPending = () =>
+    createPendingRef.current || togglePendingRef.current || editPendingRef.current || confirmPendingRef.current;
+
+  const confirmPending = deleteM.isPending || regenM.isPending;
+  const anyMutationPending = createM.isPending || toggleM.isPending || editM.isPending || confirmPending;
+
   const copy = async (text: string, id: string) => {
     if (await copyToClipboard(text)) {
       setCopied(id);
       setTimeout(() => setCopied(null), 2000);
-    }
+    } else toast.error(t('common.copyFailed'));
   };
 
   const openCreate = () => {
+    if (isAnyRefPending() || anyMutationPending) return;
     setForm(emptyForm);
     setFormError(null);
     setShowForm(true);
   };
 
   const submitCreate = async () => {
+    if (createPendingRef.current || isAnyRefPending() || anyMutationPending) return;
     if (!isValidInstanceId(form.instanceId)) {
       setFormError(t('plugins.instances.errors.invalidId'));
       return;
@@ -61,9 +114,14 @@ export function PluginInstances({ pluginId }: { pluginId: string }) {
       return;
     }
     if (!isValidInstanceSecret(form.secret)) {
-      setFormError(t('plugins.instances.errors.invalidSecret'));
+      const count = captionLength(form.secret.trim());
+      setFormError(
+        count > 512 ? t('common.fieldTooLong', { max: 512, count }) : t('plugins.instances.errors.invalidSecret'),
+      );
       return;
     }
+    createPendingRef.current = true;
+    beginBusy();
     try {
       const created = await createM.mutateAsync({
         instanceId: form.instanceId,
@@ -72,27 +130,44 @@ export function PluginInstances({ pluginId }: { pluginId: string }) {
         secret: form.secret.trim() || undefined,
         config: parsed.value,
       });
-      setShowForm(false);
-      setForm(emptyForm);
-      setMintedKind('created');
-      setMinted(created);
-      toast.success(t('plugins.instances.toasts.created'), created.instanceId);
+      if (mountedRef.current) {
+        setShowForm(false);
+        setForm(emptyForm);
+        setMintedKind('created');
+        setMinted(created);
+        toast.success(t('plugins.instances.toasts.created'), created.instanceId);
+      }
     } catch (err) {
       const e = err as Error & { status?: number };
-      setFormError(e.status === 409 ? t('plugins.instances.errors.duplicateId') : e.message);
+      if (mountedRef.current) {
+        setFormError(e.status === 409 ? t('plugins.instances.errors.duplicateId') : e.message);
+      }
+    } finally {
+      createPendingRef.current = false;
+      endBusy();
     }
   };
 
   const toggleEnabled = async (inst: InstanceView) => {
+    if (togglePendingRef.current || isAnyRefPending() || anyMutationPending) return;
+    togglePendingRef.current = true;
+    beginBusy();
     try {
-      await updateM.mutateAsync({ instanceId: inst.instanceId, body: { enabled: !inst.enabled } });
-      toast.success(t('plugins.instances.toasts.updated'), inst.instanceId);
+      await toggleM.mutateAsync({ instanceId: inst.instanceId, body: { enabled: !inst.enabled } });
+      if (mountedRef.current) toast.success(t('plugins.instances.toasts.updated'), inst.instanceId);
     } catch (err) {
-      toast.error(t('plugins.instances.toasts.actionFailed'), (err as Error).message);
+      if (mountedRef.current) toast.error(t('plugins.instances.toasts.actionFailed'), (err as Error).message);
+    } finally {
+      togglePendingRef.current = false;
+      endBusy();
     }
   };
 
+  const editVisit = useRef<object | null>(null);
+
   const openEdit = (inst: InstanceView) => {
+    if (isAnyRefPending() || anyMutationPending) return;
+    editVisit.current = {};
     setEditing(inst);
     setEditForm({
       sessionScope: inst.sessionScope ?? '',
@@ -101,43 +176,67 @@ export function PluginInstances({ pluginId }: { pluginId: string }) {
     setEditError(null);
   };
 
+  const closeEdit = () => {
+    editVisit.current = null;
+    setEditing(null);
+    setEditError(null);
+  };
+
   const submitEdit = async () => {
-    if (!editing) return;
+    if (!editing || editPendingRef.current || isAnyRefPending() || anyMutationPending) return;
+    const visit = editVisit.current;
+    const instanceId = editing.instanceId;
     const parsed = parseInstanceConfig(editForm.config);
     if (!parsed.ok) {
       setEditError(t('plugins.instances.errors.invalidJson'));
       return;
     }
+    editPendingRef.current = true;
+    beginBusy();
     try {
-      await updateM.mutateAsync({
-        instanceId: editing.instanceId,
-        // Blank → omit (leave scope unchanged); mirrors create. Sending '' would corrupt an
-        // all-sessions (null) instance into a literal empty scope the backend never clears.
-        body: { sessionScope: editForm.sessionScope.trim() || undefined, config: parsed.value ?? {} },
+      await editM.mutateAsync({
+        instanceId,
+        // Blank means all sessions (null, or omitted when already unscoped). Never '': the API rejects it.
+        body: { sessionScope: parseEditScope(editing.sessionScope, editForm.sessionScope), config: parsed.value ?? {} },
       });
-      setEditing(null);
-      toast.success(t('plugins.instances.toasts.updated'), editing.instanceId);
+      if (mountedRef.current) {
+        if (editVisit.current === visit) closeEdit();
+        toast.success(t('plugins.instances.toasts.updated'), instanceId);
+      }
     } catch (err) {
-      setEditError((err as Error).message);
+      if (mountedRef.current && editVisit.current === visit) setEditError((err as Error).message);
+    } finally {
+      editPendingRef.current = false;
+      endBusy();
     }
   };
 
+  // A created or regenerated secret is shown once, from its request's answer, by this component. Its dialog stays until
+  // that answer is in: on top of the plugin dialog it keeps an Escape or a click from closing that dialog, and this
+  // component with it, while the request runs (a regenerate has already retired the old secret by then).
   const runConfirm = async () => {
-    if (!confirm) return;
+    if (!confirm || confirmPendingRef.current || isAnyRefPending() || anyMutationPending) return;
     const { type, inst } = confirm;
-    setConfirm(null);
+    confirmPendingRef.current = true;
+    beginBusy();
     try {
       if (type === 'delete') {
         await deleteM.mutateAsync(inst.instanceId);
-        toast.success(t('plugins.instances.toasts.deleted'), inst.instanceId);
+        if (mountedRef.current) toast.success(t('plugins.instances.toasts.deleted'), inst.instanceId);
       } else {
         const res = await regenM.mutateAsync(inst.instanceId);
-        setMintedKind('regenerated');
-        setMinted(res);
-        toast.success(t('plugins.instances.toasts.secretRegenerated'), inst.instanceId);
+        if (mountedRef.current) {
+          setMintedKind('regenerated');
+          setMinted(res);
+          toast.success(t('plugins.instances.toasts.secretRegenerated'), inst.instanceId);
+        }
       }
     } catch (err) {
-      toast.error(t('plugins.instances.toasts.actionFailed'), (err as Error).message);
+      if (mountedRef.current) toast.error(t('plugins.instances.toasts.actionFailed'), (err as Error).message);
+    } finally {
+      confirmPendingRef.current = false;
+      endBusy();
+      if (mountedRef.current) setConfirm(null);
     }
   };
 
@@ -145,7 +244,7 @@ export function PluginInstances({ pluginId }: { pluginId: string }) {
     <div className="plugin-instances">
       <div className="pi-header">
         <p className="pi-desc">{t('plugins.instances.description')}</p>
-        <button className="btn-primary" onClick={openCreate}>
+        <button className="btn-primary" onClick={openCreate} disabled={anyMutationPending}>
           <Plus size={16} />
           {t('plugins.instances.create')}
         </button>
@@ -186,23 +285,31 @@ export function PluginInstances({ pluginId }: { pluginId: string }) {
                 <button
                   className="icon-btn"
                   onClick={() => void toggleEnabled(inst)}
+                  disabled={anyMutationPending}
                   title={t(`plugins.instances.actions.${inst.enabled ? 'disable' : 'enable'}`)}
                 >
                   <Power size={16} />
                 </button>
                 <button
                   className="icon-btn"
-                  onClick={() => setConfirm({ type: 'regenerate', inst })}
+                  onClick={() => !isAnyRefPending() && !anyMutationPending && setConfirm({ type: 'regenerate', inst })}
+                  disabled={anyMutationPending}
                   title={t('plugins.instances.actions.regenerate')}
                 >
                   <RefreshCw size={16} />
                 </button>
-                <button className="icon-btn" onClick={() => openEdit(inst)} title={t('plugins.instances.actions.edit')}>
+                <button
+                  className="icon-btn"
+                  onClick={() => openEdit(inst)}
+                  disabled={anyMutationPending}
+                  title={t('plugins.instances.actions.edit')}
+                >
                   <Pencil size={16} />
                 </button>
                 <button
                   className="icon-btn danger"
-                  onClick={() => setConfirm({ type: 'delete', inst })}
+                  onClick={() => !isAnyRefPending() && !anyMutationPending && setConfirm({ type: 'delete', inst })}
+                  disabled={anyMutationPending}
                   title={t('plugins.instances.actions.delete')}
                 >
                   <Trash2 size={16} />
@@ -217,18 +324,27 @@ export function PluginInstances({ pluginId }: { pluginId: string }) {
       {showForm && (
         <Modal
           open
-          onClose={() => setShowForm(false)}
+          onClose={() => {
+            if (!createPendingRef.current && !createM.isPending) setShowForm(false);
+          }}
+          hideCloseButton={createM.isPending}
           title={t('plugins.instances.create')}
           closeLabel={t('common.close')}
           footer={
             <>
-              <button className="btn-secondary" onClick={() => setShowForm(false)}>
+              <button
+                className="btn-secondary"
+                onClick={() => {
+                  if (!createPendingRef.current && !createM.isPending) setShowForm(false);
+                }}
+                disabled={createM.isPending}
+              >
                 {t('common.cancel')}
               </button>
               <button
                 className="btn-primary"
                 onClick={() => void submitCreate()}
-                disabled={createM.isPending || !form.instanceId}
+                disabled={anyMutationPending || !form.instanceId}
               >
                 {createM.isPending ? <Loader2 className="animate-spin" size={16} /> : t('common.create')}
               </button>
@@ -272,6 +388,7 @@ export function PluginInstances({ pluginId }: { pluginId: string }) {
           <label htmlFor="pi-5">{t('plugins.instances.form.config')}</label>
           <textarea
             id="pi-5"
+            className="pi-json"
             value={form.config}
             placeholder={t('plugins.instances.form.configPlaceholder')}
             onChange={e => setForm({ ...form, config: e.target.value })}
@@ -284,7 +401,8 @@ export function PluginInstances({ pluginId }: { pluginId: string }) {
       {minted && (
         <Modal
           open
-          onClose={() => setMinted(null)}
+          onClose={() => {}}
+          hideCloseButton
           title={
             mintedKind === 'regenerated'
               ? t('plugins.instances.regenerate.title')
@@ -301,15 +419,42 @@ export function PluginInstances({ pluginId }: { pluginId: string }) {
           <label>{t('plugins.instances.created.secret')}</label>
           <div className="pi-secret">
             <code>{minted.secret}</code>
-            <button className="btn-primary" onClick={() => void copy(minted.secret, 'secret')}>
+            <button
+              className="btn-primary"
+              onClick={() => void copy(minted.secret, 'secret')}
+              aria-label={t('plugins.instances.actions.copy')}
+              title={t('plugins.instances.actions.copy')}
+            >
               {copied === 'secret' ? <Check size={16} /> : <Copy size={16} />}
             </button>
           </div>
+          {/* Revealed only here; later reads mask it, so an auto-generated token is lost if not shown. */}
+          {minted.verifyToken && (
+            <>
+              <label>{t('plugins.instances.created.verifyToken')}</label>
+              <div className="pi-secret">
+                <code>{minted.verifyToken}</code>
+                <button
+                  className="btn-primary"
+                  onClick={() => void copy(minted.verifyToken!, 'verifyToken')}
+                  aria-label={t('plugins.instances.actions.copy')}
+                  title={t('plugins.instances.actions.copy')}
+                >
+                  {copied === 'verifyToken' ? <Check size={16} /> : <Copy size={16} />}
+                </button>
+              </div>
+            </>
+          )}
           <label>{t('plugins.instances.created.ingressUrls')}</label>
           {minted.ingressUrls.map(u => (
             <div key={u.route} className="pi-secret">
               <code>{u.url}</code>
-              <button className="btn-primary" onClick={() => void copy(u.url, `mint-${u.route}`)}>
+              <button
+                className="btn-primary"
+                onClick={() => void copy(u.url, `mint-${u.route}`)}
+                aria-label={t('plugins.instances.actions.copy')}
+                title={t('plugins.instances.actions.copy')}
+              >
                 {copied === `mint-${u.route}` ? <Check size={16} /> : <Copy size={16} />}
               </button>
             </div>
@@ -317,24 +462,29 @@ export function PluginInstances({ pluginId }: { pluginId: string }) {
         </Modal>
       )}
 
-      {/* Edit modal — sessionScope + config */}
+      {/* Edit modal: sessionScope + config */}
       {editing && (
         <Modal
           open
-          onClose={() => setEditing(null)}
+          onClose={() => {
+            if (!editPendingRef.current && !editM.isPending) closeEdit();
+          }}
+          hideCloseButton={editM.isPending}
           title={t('plugins.instances.edit.title', { id: editing.instanceId })}
           closeLabel={t('common.close')}
           footer={
             <>
-              <button className="btn-secondary" onClick={() => setEditing(null)}>
+              <button
+                className="btn-secondary"
+                onClick={() => {
+                  if (!editPendingRef.current && !editM.isPending) closeEdit();
+                }}
+                disabled={editM.isPending}
+              >
                 {t('common.cancel')}
               </button>
-              <button className="btn-primary" onClick={() => void submitEdit()} disabled={updateM.isPending}>
-                {updateM.isPending ? (
-                  <Loader2 className="animate-spin" size={16} />
-                ) : (
-                  t('plugins.instances.actions.save')
-                )}
+              <button className="btn-primary" onClick={() => void submitEdit()} disabled={anyMutationPending}>
+                {editM.isPending ? <Loader2 className="animate-spin" size={16} /> : t('plugins.instances.actions.save')}
               </button>
             </>
           }
@@ -344,13 +494,16 @@ export function PluginInstances({ pluginId }: { pluginId: string }) {
             id="pi-6"
             type="text"
             value={editForm.sessionScope}
+            disabled={editM.isPending}
             placeholder={t('plugins.instances.form.sessionScopePlaceholder')}
             onChange={e => setEditForm({ ...editForm, sessionScope: e.target.value })}
           />
           <label htmlFor="pi-7">{t('plugins.instances.form.config')}</label>
           <textarea
             id="pi-7"
+            className="pi-json"
             value={editForm.config}
+            disabled={editM.isPending}
             placeholder={t('plugins.instances.form.configPlaceholder')}
             onChange={e => setEditForm({ ...editForm, config: e.target.value })}
           />
@@ -362,20 +515,34 @@ export function PluginInstances({ pluginId }: { pluginId: string }) {
       {confirm && (
         <Modal
           open
-          onClose={() => setConfirm(null)}
+          onClose={() => {
+            if (!confirmPendingRef.current && !confirmPending) setConfirm(null);
+          }}
+          hideCloseButton={confirmPending}
           title={t(`plugins.instances.${confirm.type}.title`)}
           className="confirm-modal"
           closeLabel={t('common.close')}
           footer={
             <>
-              <button className="btn-secondary" onClick={() => setConfirm(null)}>
+              <button
+                className="btn-secondary"
+                onClick={() => {
+                  if (!confirmPendingRef.current && !confirmPending) setConfirm(null);
+                }}
+                disabled={confirmPending}
+              >
                 {t('common.cancel')}
               </button>
               <button
                 className={confirm.type === 'delete' ? 'btn-danger' : 'btn-primary'}
                 onClick={() => void runConfirm()}
+                disabled={anyMutationPending}
               >
-                {t(`plugins.instances.${confirm.type}.action`)}
+                {confirmPending ? (
+                  <Loader2 className="animate-spin" size={16} />
+                ) : (
+                  t(`plugins.instances.${confirm.type}.action`)
+                )}
               </button>
             </>
           }

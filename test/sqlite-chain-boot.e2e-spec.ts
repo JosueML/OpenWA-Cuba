@@ -12,18 +12,23 @@ process.env.RATE_LIMIT_SHORT_LIMIT = '100000';
 process.env.RATE_LIMIT_MEDIUM_LIMIT = '100000';
 process.env.RATE_LIMIT_LONG_LIMIT = '100000';
 process.env.DATABASE_SYNCHRONIZE = 'false';
-// The main connection defaults synchronize to true when the env is merely absent (configuration.ts
-// maps !== 'false'), so deleting the env would silently boot main through synchronize. Set it to
-// 'false' explicitly: BOTH connections must run their migration chains.
+// The main connection already runs its chain when the env is absent; 'false' is set explicitly so a
+// value leaking in from the shell cannot boot main through synchronize. BOTH chains must run.
 process.env.MAIN_DATABASE_SYNCHRONIZE = 'false';
 // Fresh throwaway files per run; the chain must CREATE everything that exists in them.
 import { existsSync, readFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-const dataDb = join(tmpdir(), `openwa-chain-${process.pid}.sqlite`);
-const mainDb = join(tmpdir(), `openwa-chain-main-${process.pid}.sqlite`);
-const keyFile = join(tmpdir(), `openwa-chain-key-${process.pid}`);
-for (const f of [dataDb, mainDb, keyFile]) rmSync(f, { force: true });
+const chainRunId = `${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+const dataDb = join(tmpdir(), `openwa-e2e-chain-${chainRunId}.sqlite`);
+const mainDb = join(tmpdir(), `openwa-e2e-chain-main-${chainRunId}.sqlite`);
+const keyFile = join(tmpdir(), `openwa-e2e-chain-key-${chainRunId}`);
+const cleanupChainFiles = (): void => {
+  for (const f of [dataDb, `${dataDb}-wal`, `${dataDb}-shm`, mainDb, `${mainDb}-wal`, `${mainDb}-shm`, keyFile]) {
+    rmSync(f, { force: true });
+  }
+};
+cleanupChainFiles();
 process.env.DATABASE_NAME = dataDb;
 process.env.MAIN_DATABASE_NAME = mainDb;
 process.env.BOOTSTRAP_KEY_FILE = keyFile;
@@ -47,9 +52,9 @@ describe('production SQLite schema path: full migration chain from scratch (e2e)
 
   afterAll(async () => {
     try {
-      await app.close();
+      await app?.close();
     } finally {
-      for (const f of [dataDb, mainDb, keyFile]) rmSync(f, { force: true });
+      cleanupChainFiles();
     }
   });
 

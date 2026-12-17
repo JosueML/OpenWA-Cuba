@@ -1,13 +1,20 @@
+import { captureSessionWrites, SessionWriteScope } from '../../common/utils/session-write-scope';
 import {
   BadRequestException,
   HttpException,
   InternalServerErrorException,
   NotFoundException,
+  NotImplementedException,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import { SendPacingService, SEND_PACING_LIMITED, countsTowardSendBreaker } from './send-pacing.service';
+import { SendPacingService, SEND_PACING_LIMITED, countsTowardSendBreaker, sentNothing } from './send-pacing.service';
+import { markNothingSent, markOutcomeUnknown } from '../../common/errors/engine-not-sent.error';
+import { EngineNotReadyError } from '../../common/errors/engine-not-ready.error';
+import { RecipientUnreachableError } from '../../common/errors/recipient-unreachable.error';
+import { EnginePageError, RecipientLookupUnansweredError } from '../../common/errors/engine-page.error';
 import { EngineRefusedError } from '../../common/errors/engine-refused.error';
 import { EngineNotSupportedError } from '../../common/errors/engine-not-supported.error';
+import { EngineThrottledError } from '../../common/errors/engine-throttled.error';
 import { SsrfBlockedError } from '../../common/security/ssrf-guard';
 import { computeSendPacingConfig, type SendPacingConfig } from './send-pacing.config';
 import { getSendPacingRefusals, resetSendPacingRefusals } from '../../common/metrics/send-pacing-metrics';
@@ -40,6 +47,7 @@ const build = (
   sentToday = 0,
   session: Session | null = sessionAged(0),
   chat: { hasHistory?: boolean; coldToday?: number } = {},
+  projector?: unknown,
 ): Harness => {
   const count = jest.fn().mockResolvedValue(sentToday);
   const findOne = jest.fn().mockResolvedValue(session);
@@ -48,8 +56,15 @@ const build = (
   const exists = jest.fn().mockResolvedValue(chat.hasHistory ?? true);
   const createQueryBuilder = jest.fn(() => {
     const qb: Record<string, unknown> = {};
-    for (const method of ['select', 'where', 'andWhere']) qb[method] = jest.fn(() => qb);
-    qb.getRawOne = jest.fn().mockResolvedValue({ count: chat.coldToday ?? 0 });
+    for (const method of ['select', 'addSelect', 'where', 'andWhere', 'groupBy', 'from', 'setParameters']) {
+      qb[method] = jest.fn(() => qb);
+    }
+    qb.getQuery = jest.fn(() => 'SELECT "chatId", MIN("createdAt") AS "firstOut" FROM "messages"');
+    qb.getParameters = jest.fn(() => ({}));
+    // The chats the account started today, one row each: the day's count is how many there are.
+    qb.getRawMany = jest
+      .fn()
+      .mockResolvedValue(Array.from({ length: chat.coldToday ?? 0 }, (_, i) => ({ chatId: `cold-${i}@c.us` })));
     return qb;
   });
   const configService = {
@@ -57,11 +72,22 @@ const build = (
       key === 'sendPacing' ? { ...computeSendPacingConfig({}), enabled: true, ...config } : undefined,
   } as unknown as ConfigService;
   const audit = { logWarn: jest.fn().mockResolvedValue(null), logInfo: jest.fn().mockResolvedValue(null) };
+  // No stored pairing of chat spellings.
+  const manager = {
+    createQueryBuilder,
+    getRepository: () => ({
+      find: jest.fn().mockResolvedValue([]),
+      existsBy: jest.fn().mockResolvedValue(false),
+      upsert: jest.fn(),
+    }),
+  };
   const service = new SendPacingService(
-    { count, exists, createQueryBuilder } as unknown as Repository<Message>,
+    { count, exists, createQueryBuilder, manager } as unknown as Repository<Message>,
     { findOne } as unknown as Repository<Session>,
     configService,
     audit as unknown as ConstructorParameters<typeof SendPacingService>[3],
+    undefined,
+    projector as ConstructorParameters<typeof SendPacingService>[5],
   );
   return { service, count, findOne, audit, exists };
 };
@@ -83,6 +109,15 @@ const expectPacingRefusal = async (promise: Promise<unknown>): Promise<Record<st
 
 describe('SendPacingService', () => {
   beforeEach(() => resetSendPacingRefusals());
+
+  it('settles an admission only once', async () => {
+    const { service } = build({ warmupSchedule: [1] });
+    const settle = await service.assertSendAllowed('s1', 'first@c.us', { whilePreparing: true });
+    settle?.(true);
+    settle?.();
+
+    await expectPacingRefusal(service.assertSendAllowed('s1', 'second@c.us'));
+  });
 
   describe('when disabled', () => {
     // The disabled path must cost nothing and change nothing — a deployment that has not opted in
@@ -168,6 +203,36 @@ describe('SendPacingService', () => {
       // Until the next UTC midnight — never zero, or a client would retry immediately in a loop.
       expect(body.retryAfterSeconds).toBeGreaterThan(0);
       expect(body.retryAfterSeconds).toBeLessThanOrEqual(86_400);
+    });
+  });
+
+  describe('a session whose row is gone', () => {
+    it('drops its breaker, admission hold and group tally when the projector forgets it, and no other, session', async () => {
+      let forget!: (sessionId: string) => void;
+      const projector = {
+        recoveryQueue: () => undefined,
+        onForgetSession: (listener: (sessionId: string) => void) => {
+          forget = listener;
+        },
+      };
+      const { service } = build({ breakerThreshold: 1, warmupSchedule: [1000] }, 0, sessionAged(0), {}, projector);
+      const kept = service as unknown as {
+        holds: Map<string, unknown>;
+        groupReachoutTally: Map<string, unknown>;
+      };
+      for (const id of ['s1', 's2']) {
+        service.recordSendFailure(id);
+        kept.holds.set(id, { dayStartMs: 0, admissions: [] });
+        kept.groupReachoutTally.set(id, { dayStartMs: 0, count: 1 });
+      }
+      await expectPacingRefusal(service.assertSendAllowed('s1'));
+
+      forget('s1');
+
+      expect([...kept.holds.keys()]).toEqual(['s2']);
+      expect([...kept.groupReachoutTally.keys()]).toEqual(['s2']);
+      await expect(service.assertSendAllowed('s1')).resolves.toBeUndefined();
+      await expectPacingRefusal(service.assertSendAllowed('s2'));
     });
   });
 
@@ -274,7 +339,21 @@ describe('computeSendPacingConfig', () => {
   // A schedule with one bad entry falls back WHOLESALE rather than skipping the entry: a ramp with a
   // hole in it would apply a different policy than the operator wrote, and quietly sending more than
   // intended is the one outcome this feature exists to prevent.
-  it.each(['5,abc,20', '5,0,20', '', '   ', '5,-1'])('falls back to the default schedule for %p', raw => {
+  it.each(['5,abc,20', '5,0,20', '', '   ', '5,-1', '5,10.9,20', '1e2,20', '0x10,20'])(
+    'falls back to the default schedule for %p',
+    raw => {
+      const parsed = computeSendPacingConfig({ SEND_PACING_WARMUP_SCHEDULE: raw }).warmupSchedule;
+      expect(parsed).toEqual(computeSendPacingConfig({}).warmupSchedule);
+    },
+  );
+
+  // A container env cannot carry the empty value: the blank-clearing at boot deletes it, and the
+  // default schedule applies instead. `0` and `off` survive that, so they are the portable off switch.
+  it.each(['', '0', 'off', ' OFF '])('disables the cold-reachout rule for %p', raw => {
+    expect(computeSendPacingConfig({ SEND_PACING_COLD_DAILY_CAP: raw }).coldSchedule).toEqual([]);
+  });
+
+  it.each(['0', 'off'])('keeps the warm-up schedule on its default for %p', raw => {
     const parsed = computeSendPacingConfig({ SEND_PACING_WARMUP_SCHEDULE: raw }).warmupSchedule;
     expect(parsed).toEqual(computeSendPacingConfig({}).warmupSchedule);
   });
@@ -282,12 +361,23 @@ describe('computeSendPacingConfig', () => {
   it.each([
     ['SEND_PACING_BREAKER_THRESHOLD', 'breakerThreshold'],
     ['SEND_PACING_BREAKER_COOLDOWN_MS', 'breakerCooldownMs'],
-  ])('falls back on a nonsensical %s', (envKey, field) => {
-    const withGarbage = computeSendPacingConfig({ [envKey]: 'nonsense' });
-    const withZero = computeSendPacingConfig({ [envKey]: '0' });
+  ])('falls back on a nonsensical, fractional, non-decimal, or unsafe %s', (envKey, field) => {
     const defaults = computeSendPacingConfig({});
-    expect(withGarbage[field as 'breakerThreshold']).toBe(defaults[field as 'breakerThreshold']);
-    expect(withZero[field as 'breakerThreshold']).toBe(defaults[field as 'breakerThreshold']);
+    for (const bad of ['nonsense', '0', '-5', '1.9', '1e4', '0x100', '1e30', '9007199254740992', '   ']) {
+      const cfg = computeSendPacingConfig({ [envKey]: bad });
+      expect(cfg[field as 'breakerThreshold']).toBe(defaults[field as 'breakerThreshold']);
+    }
+  });
+
+  it('enforces minimum and date-safe maximum bounds on SEND_PACING_BREAKER_COOLDOWN_MS', () => {
+    const defaults = computeSendPacingConfig({});
+    expect(computeSendPacingConfig({ SEND_PACING_BREAKER_COOLDOWN_MS: '999' }).breakerCooldownMs).toBe(
+      defaults.breakerCooldownMs,
+    );
+    expect(computeSendPacingConfig({ SEND_PACING_BREAKER_COOLDOWN_MS: '1000' }).breakerCooldownMs).toBe(1000);
+    expect(
+      computeSendPacingConfig({ SEND_PACING_BREAKER_COOLDOWN_MS: String(36500 * 86_400_000 + 1) }).breakerCooldownMs,
+    ).toBe(defaults.breakerCooldownMs);
   });
 });
 
@@ -316,7 +406,7 @@ describe('send paths consult the governor', () => {
 
     // The recipient must reach the governor too: without it the cold-reachout rule has nothing to
     // classify and silently degrades to the overall cap.
-    expect(pacing.assertSendAllowed).toHaveBeenCalledWith('s1', 'c@c.us');
+    expect(pacing.assertSendAllowed).toHaveBeenCalledWith('s1', 'c@c.us', { whilePreparing: true });
     // The ordering decision, pinned: a paced-out send is never offered to plugins, so no
     // `message:sending` fires and nothing is persisted or sent.
     expect(hookManager.execute).not.toHaveBeenCalled();
@@ -345,16 +435,16 @@ describe('send paths consult the governor', () => {
   // This path does NOT go through MessageService, which is exactly why it needs its own call —
   // sending a product is a real outbound chat message, not a catalog read.
   it('CatalogService.sendProduct refuses before the engine is asked', async () => {
-    const engine = { sendProduct: jest.fn(), sendCatalog: jest.fn() };
+    const hookManager = { execute: jest.fn() };
+    const engine = { sendProduct: jest.fn() };
     const pacing = refusing();
-    const service = new CatalogService({ require: () => engine } as never, pacing as never);
+    const service = new CatalogService({ require: () => engine } as never, pacing as never, hookManager as never);
 
     await expect(service.sendProduct('s1', 'c@c.us', 'p1')).rejects.toBeInstanceOf(HttpException);
-    await expect(service.sendCatalog('s1', 'c@c.us')).rejects.toBeInstanceOf(HttpException);
 
-    expect(pacing.assertSendAllowed).toHaveBeenCalledTimes(2);
+    expect(pacing.assertSendAllowed).toHaveBeenCalledWith('s1', 'c@c.us', { untilSettled: true });
+    expect(hookManager.execute).not.toHaveBeenCalled();
     expect(engine.sendProduct).not.toHaveBeenCalled();
-    expect(engine.sendCatalog).not.toHaveBeenCalled();
   });
 
   // Group participant adds reach WhatsApp with no moderation gate of any kind, so the governor is
@@ -409,9 +499,17 @@ describe('send paths consult the governor', () => {
       pacing as never,
     );
 
-    await (service as unknown as { processBatch: (id: string) => Promise<void> }).processBatch('b1');
+    await (
+      service as unknown as {
+        processBatch: (id: string, reserved: boolean, lifetime: SessionWriteScope) => Promise<void>;
+      }
+    ).processBatch(
+      'b1',
+      false,
+      captureSessionWrites((service as unknown as { batchRepository: object }).batchRepository, 's1'),
+    );
 
-    expect(pacing.assertSendAllowed).toHaveBeenCalledWith('s1', 'c@c.us');
+    expect(pacing.assertSendAllowed).toHaveBeenCalledWith('s1', 'c@c.us', { untilSettled: true });
     expect(hookManager.execute).not.toHaveBeenCalledWith('message:sending', expect.anything(), expect.anything());
     expect(engine.sendTextMessage).not.toHaveBeenCalled();
   });
@@ -505,7 +603,7 @@ describe('SendPacingService cold-reachout cap', () => {
   it('does not count a chat this account already has history with', async () => {
     const { service, exists } = build(cold(), 0, sessionAged(0), { hasHistory: true, coldToday: 99 });
 
-    await expect(service.assertSendAllowed('s1', 'known@c.us')).resolves.toBeUndefined();
+    await expect(service.assertSendAllowed('s1', 'known@c.us')).resolves.toBeInstanceOf(Function);
 
     // Probed under both user-id dialects: stored rows may carry either spelling.
     expect(exists).toHaveBeenCalledWith({
@@ -516,10 +614,27 @@ describe('SendPacingService cold-reachout cap', () => {
     });
   });
 
+  // An earlier version filed a send under the chat id as its caller wrote it, so a send naming that spelling finds
+  // its history there too.
+  it('looks for history under the chat id as its caller wrote it as well', async () => {
+    const { service, exists } = build(cold(), 0, sessionAged(0), { hasHistory: true, coldToday: 99 });
+
+    await expect(
+      service.assertSendAllowed('s1', '628111@s.whatsapp.net', { writtenAs: '628111:12@S.WHATSAPP.NET' }),
+    ).resolves.toBeInstanceOf(Function);
+
+    expect(exists).toHaveBeenCalledWith({
+      where: [
+        { sessionId: 's1', chatId: '628111:12@S.WHATSAPP.NET' },
+        { sessionId: 's1', chatId: '628111:12@c.us' },
+      ],
+    });
+  });
+
   it("allows a cold reachout while the day's allowance remains", async () => {
     const { service } = build(cold(), 0, sessionAged(0), { hasHistory: false, coldToday: 2 });
 
-    await expect(service.assertSendAllowed('s1', 'stranger@c.us')).resolves.toBeUndefined();
+    await expect(service.assertSendAllowed('s1', 'stranger@c.us')).resolves.toBeInstanceOf(Function);
   });
 
   it('refuses the cold reachout that would exceed the allowance', async () => {
@@ -537,7 +652,7 @@ describe('SendPacingService cold-reachout cap', () => {
     await expectPacingRefusal(young.service.assertSendAllowed('s1', 'stranger@c.us'));
 
     const older = build(cold({ coldSchedule: [3, 30] }), 0, sessionAged(1), { hasHistory: false, coldToday: 5 });
-    await expect(older.service.assertSendAllowed('s1', 'stranger@c.us')).resolves.toBeUndefined();
+    await expect(older.service.assertSendAllowed('s1', 'stranger@c.us')).resolves.toBeInstanceOf(Function);
   });
 
   // A status post addresses no one in particular, so it is not a reachout and must never consume the
@@ -556,7 +671,7 @@ describe('SendPacingService cold-reachout cap', () => {
       coldToday: 999,
     });
 
-    await expect(service.assertSendAllowed('s1', 'stranger@c.us')).resolves.toBeUndefined();
+    await expect(service.assertSendAllowed('s1', 'stranger@c.us')).resolves.toBeInstanceOf(Function);
 
     expect(exists).not.toHaveBeenCalled();
   });
@@ -593,15 +708,55 @@ describe('countsTowardSendBreaker', () => {
     ['a disconnected engine (503)', new ServiceUnavailableException('engine not connected')],
     ['a malformed request (400)', new BadRequestException('recipients is required')],
     ['an unknown message id (404)', new NotFoundException('message not found')],
+    [
+      'a send whose recipient lookup did not answer (500 RecipientLookupUnansweredError)',
+      new RecipientLookupUnansweredError({ name: 'Error', message: 'No LID for user' }, new Error('No LID for user')),
+    ],
+    [
+      'a server-side fault the engine marked as raised before anything was sent',
+      markNothingSent(new InternalServerErrorException('sharp could not load')),
+    ],
   ])('does not count %s', (_label, error) => {
     expect(countsTowardSendBreaker(error)).toBe(false);
   });
 
   it.each([
     ['a WhatsApp refusal (403 EngineRefusedError)', new EngineRefusedError('not allowed to send here')],
+    ['a WhatsApp rate limit (503 EngineThrottledError)', new EngineThrottledError('WhatsApp rate-limited the send')],
     ['a raw engine error', new Error('ack error 500')],
     ['a server-side fault', new InternalServerErrorException('boom')],
+    [
+      'a failure WhatsApp Web threw in the page (500 EnginePageError)',
+      new EnginePageError({ name: 'TypeError', message: 'x' }, new Error('page threw {}')),
+    ],
   ])('counts %s', (_label, error) => {
     expect(countsTowardSendBreaker(error)).toBe(true);
+  });
+});
+
+// A bulk item or product card whose engine proves nothing went out hands its admission back at once, as a keyed
+// send frees its Idempotency-Key on the same proof. Held instead, it refused the next send near the cap.
+describe('sentNothing', () => {
+  it('reads any refusal the engine marked as raised before the send as nothing sent, a 501 included', () => {
+    const refusal = (): NotImplementedException =>
+      new NotImplementedException('whatsapp-web.js cannot send a poll to a channel; nothing was sent.');
+
+    expect(sentNothing(markNothingSent(refusal()))).toBe(true);
+    expect(sentNothing(refusal())).toBe(false);
+  });
+
+  // An adapter answers a client status once the write may already have left; the status alone proves nothing then.
+  it.each([
+    ['a not-ready 409', () => new EngineNotReadyError()],
+    ['an unreachable-recipient 400', () => new RecipientUnreachableError('628111@c.us')],
+    ['a 404', () => new NotFoundException('message not found')],
+  ])('reads %s the engine marked as raised after the send was attempted as an unknown outcome', (_label, make) => {
+    expect(sentNothing(make())).toBe(true);
+    expect(sentNothing(markOutcomeUnknown(make()))).toBe(false);
+  });
+
+  it('keeps the hand-back for a refusal WhatsApp answered and for an unmarked client fault', () => {
+    expect(sentNothing(new EngineRefusedError('not allowed to send here'))).toBe(true);
+    expect(sentNothing(new BadRequestException('recipients is required'))).toBe(true);
   });
 });

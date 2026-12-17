@@ -1,7 +1,7 @@
 import { BufferJSON as stub } from '@whiskeysockets/baileys';
 
 /**
- * `package.json`'s `jest.moduleNameMapper` redirects the whole `@whiskeysockets/baileys` package to a
+ * `jest.config.cjs`'s `moduleNameMapper` redirects the whole `@whiskeysockets/baileys` package to a
  * hand-written stub, so the one test that named the message-store BufferJSON round-trip exercised the
  * stub — and its fixture carried no binary field, so the assertions held under ANY replacer/reviver
  * pair, including identity. A regression in that serialization could not fail CI.
@@ -39,6 +39,17 @@ describe('the BufferJSON stub encodes bytes the way the library does', () => {
     expect(back.mediaKey).toEqual(Buffer.from([0x01, 0x02, 0x03, 0xff]));
     expect(Buffer.isBuffer(back.fileEncSha256)).toBe(true);
     expect(back.fileEncSha256).toEqual(Buffer.from('deadbeef', 'hex'));
+  });
+
+  it('revives only the shapes the library revives', () => {
+    // The real @whiskeysockets/baileys 7.1.1 BufferJSON.reviver revives only these shapes: a numeric-key
+    // object of numbers becomes a Buffer, while array-form data and the old `{ buffer, value }`
+    // shape come back untouched.
+    const revive = (json: string): unknown => (JSON.parse(json, stub.reviver) as { a: unknown }).a;
+
+    expect(revive('{"a":{"0":1,"1":2}}')).toEqual(Buffer.from([1, 2]));
+    expect(revive('{"a":{"type":"Buffer","data":[1,2,3]}}')).toEqual({ type: 'Buffer', data: [1, 2, 3] });
+    expect(revive('{"a":{"buffer":true,"value":"AQID"}}')).toEqual({ buffer: true, value: 'AQID' });
   });
 
   // The discriminating check: an identity codec — the thing the old fixture could not tell apart

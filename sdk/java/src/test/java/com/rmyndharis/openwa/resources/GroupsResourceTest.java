@@ -111,6 +111,15 @@ class GroupsResourceTest {
     }
 
     @Test
+    void setMemberLabelSendsBody() {
+        tx.respond(200, "{\"success\":true}");
+        client.groups.setMemberLabel("s", "g@g.us", "Site A");
+        assertEquals("http://h/api/sessions/s/groups/g@g.us/member-label", tx.lastRequest().url());
+        assertEquals(HttpMethod.PUT, tx.lastRequest().method());
+        assertTrue(tx.lastRequest().body().contains("\"label\":\"Site A\""));
+    }
+
+    @Test
     void joinGroupHitsJoinPath() {
         tx.respond(200, "{\"success\":true,\"groupId\":\"g@g.us\"}");
         client.groups.joinGroup("s", "AbCdEfGhIjKl");
@@ -224,6 +233,22 @@ class GroupsResourceTest {
         tx.respond(200, "{\"success\":true,\"message\":\"ok\",\"results\":[]}");
         client.groups.rejectMembershipRequests("s", "g1@g.us", MembershipRequestActionRequest.builder().build());
         assertTrue(tx.lastRequest().url().endsWith("/membership-requests/reject"));
+    }
+
+    @Test
+    void createForwardsOptionalIdempotencyKey() {
+        CreateGroupRequest body = CreateGroupRequest.builder()
+            .name("My Group")
+            .participants(List.of("123@c.us"))
+            .build();
+        tx.respond(201, "{\"id\":\"g@g.us\",\"name\":\"My Group\",\"participants\":[]}");
+        client.groups.create("s", body, "grp-key-1");
+        assertEquals("http://h/api/sessions/s/groups", tx.lastRequest().url());
+        assertEquals("grp-key-1", tx.lastRequest().headers().get("Idempotency-Key"));
+
+        tx.respond(201, "{\"id\":\"g@g.us\",\"name\":\"My Group\",\"participants\":[]}");
+        client.groups.create("s", body);
+        assertFalse(tx.lastRequest().headers().containsKey("Idempotency-Key"));
     }
 
 }

@@ -1,5 +1,7 @@
+import * as http from 'http';
+import type { AddressInfo } from 'net';
 import { effectiveNetAllow, isNetHostAllowed, performPluginFetch } from './plugin-net';
-import type { withSafeFetch } from '../../common/security/ssrf-guard';
+import { withSafeFetch } from '../../common/security/ssrf-guard';
 
 /** A stand-in for withSafeFetch that hands `use` a canned Response and records the init it was given. */
 function fakeSafeFetch(response: Response, sink: { init?: RequestInit }): typeof withSafeFetch {
@@ -55,6 +57,15 @@ describe('isNetHostAllowed', () => {
     expect(isNetHostAllowed(['*'], 'file:///etc/passwd')).toBe(false);
     expect(isNetHostAllowed(['*'], 'not a url')).toBe(false);
   });
+
+  it('returns false immediately for non-string URLs including nested array DAGs', () => {
+    let arrDag: unknown[] = ['x'];
+    for (let i = 0; i < 29; i++) arrDag = [arrDag, arrDag];
+    const start = performance.now();
+    expect(isNetHostAllowed(['*'], arrDag as unknown as string)).toBe(false);
+    expect(isNetHostAllowed(['*'], { toString: () => 'https://api.example.com' } as unknown as string)).toBe(false);
+    expect(performance.now() - start).toBeLessThan(2000);
+  });
 });
 
 describe('performPluginFetch', () => {
@@ -86,6 +97,14 @@ describe('performPluginFetch', () => {
       performPluginFetch('https://api.example.com/t', { timeoutMs: 'abc' as unknown as number }, { fetch: fetcher }),
     ).resolves.toMatchObject({ ok: true });
     expect(sink.init?.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it.each([1.5, 0.4, 2500.9])('accepts a fractional timeoutMs of %s', async timeoutMs => {
+    // AbortSignal.timeout throws ERR_OUT_OF_RANGE for a non-integer, which failed the plugin's request.
+    const fetcher = fakeSafeFetch(cannedResponse('{}', {}), {});
+    await expect(
+      performPluginFetch('https://api.example.com/t', { timeoutMs }, { fetch: fetcher }),
+    ).resolves.toMatchObject({ ok: true });
   });
 
   it('rejects a response whose declared content-length exceeds the cap', async () => {
@@ -122,14 +141,191 @@ describe('performPluginFetch', () => {
       performPluginFetch('https://api.example.com/t', {}, { fetch: fakeSafeFetch(cannedResponse('{}', {}), sink) }),
     ).resolves.toMatchObject({ ok: true });
   });
+
+  it('caps concurrent fetches per plugin at 8 so one slow plugin cannot starve other plugins', async () => {
+    let releaseA!: () => void;
+    let releaseB!: () => void;
+    const gateA = new Promise<void>(r => (releaseA = r));
+    const gateB = new Promise<void>(r => (releaseB = r));
+    const blockingA = (<T>(_url: string, _init: RequestInit, use: (r: Response) => Promise<T> | T): Promise<T> =>
+      gateA.then(() => use(cannedResponse('{}', {})))) as unknown as typeof withSafeFetch;
+    const blockingB = (<T>(_url: string, _init: RequestInit, use: (r: Response) => Promise<T> | T): Promise<T> =>
+      gateB.then(() => use(cannedResponse('{}', {})))) as unknown as typeof withSafeFetch;
+
+    const inFlightA: Promise<unknown>[] = [];
+    const inFlightB: Promise<unknown>[] = [];
+    try {
+      for (let i = 0; i < 8; i++) {
+        inFlightA.push(performPluginFetch('https://api.example.com/a', {}, { fetch: blockingA, pluginId: 'plugin-a' }));
+      }
+
+      // Plugin A's 9th concurrent fetch is rejected immediately.
+      await expect(
+        performPluginFetch('https://api.example.com/a', {}, { fetch: blockingA, pluginId: 'plugin-a' }),
+      ).rejects.toThrow(/plugin-a.*max 8/i);
+
+      // Plugin B can still execute fetches cleanly while Plugin A holds all 8 of its own slots.
+      const sinkB: { init?: RequestInit } = {};
+      await expect(
+        performPluginFetch(
+          'https://api.example.com/b',
+          {},
+          { fetch: fakeSafeFetch(cannedResponse('{"ok":true}', {}), sinkB), pluginId: 'plugin-b' },
+        ),
+      ).resolves.toMatchObject({ ok: true, body: '{"ok":true}' });
+
+      // Global cap (16) still applies across Plugin A (8) + Plugin B (8) -> Plugin C's 17th rejects.
+      for (let i = 0; i < 8; i++) {
+        inFlightB.push(performPluginFetch('https://api.example.com/b', {}, { fetch: blockingB, pluginId: 'plugin-b' }));
+      }
+      await expect(
+        performPluginFetch('https://api.example.com/c', {}, { fetch: blockingB, pluginId: 'plugin-c' }),
+      ).rejects.toThrow(/too many concurrent.*max 16/i);
+    } finally {
+      releaseA();
+      releaseB();
+      await Promise.allSettled([...inFlightA, ...inFlightB]);
+    }
+
+    // After draining, Plugin A can fetch again.
+    await expect(
+      performPluginFetch(
+        'https://api.example.com/a',
+        {},
+        { fetch: fakeSafeFetch(cannedResponse('{}', {}), {}), pluginId: 'plugin-a' },
+      ),
+    ).resolves.toMatchObject({ ok: true });
+  });
+
+  it('treats a null init as no options and never holds a concurrency slot for it', async () => {
+    // A sandboxed plugin can send `null` across the worker bridge; the `= {}` default only covers undefined.
+    const sink: { init?: RequestInit } = {};
+    const fetcher = fakeSafeFetch(cannedResponse('{}', {}), sink);
+    for (let i = 0; i < 17; i++) {
+      await expect(performPluginFetch('https://api.example.com/t', null, { fetch: fetcher })).resolves.toMatchObject({
+        ok: true,
+      });
+    }
+    expect(sink.init?.method).toBe('GET');
+  });
+
+  it('rejects non-string url or malformed init shapes (including nested array DAGs) without calling fetch', async () => {
+    const fetchSpy = jest.fn();
+    let arrDag: unknown[] = ['x'];
+    for (let i = 0; i < 29; i++) arrDag = [arrDag, arrDag];
+
+    const start = performance.now();
+    await expect(
+      performPluginFetch(arrDag as unknown as string, {}, { fetch: fetchSpy as unknown as typeof withSafeFetch }),
+    ).rejects.toThrow(/url/i);
+    await expect(
+      performPluginFetch('https://api.example.com/t', arrDag as unknown as Record<string, unknown>, {
+        fetch: fetchSpy as unknown as typeof withSafeFetch,
+      }),
+    ).rejects.toThrow(/plain object/i);
+    await expect(
+      performPluginFetch(
+        'https://api.example.com/t',
+        { method: arrDag as unknown as string },
+        { fetch: fetchSpy as unknown as typeof withSafeFetch },
+      ),
+    ).rejects.toThrow(/method/i);
+    await expect(
+      performPluginFetch(
+        'https://api.example.com/t',
+        { headers: arrDag as unknown as Record<string, string> },
+        { fetch: fetchSpy as unknown as typeof withSafeFetch },
+      ),
+    ).rejects.toThrow(/headers/i);
+    await expect(
+      performPluginFetch(
+        'https://api.example.com/t',
+        { headers: { 'x-k': arrDag as unknown as string } },
+        { fetch: fetchSpy as unknown as typeof withSafeFetch },
+      ),
+    ).rejects.toThrow(/header/i);
+    await expect(
+      performPluginFetch(
+        'https://api.example.com/t',
+        { body: arrDag as unknown as string },
+        { fetch: fetchSpy as unknown as typeof withSafeFetch },
+      ),
+    ).rejects.toThrow(/body/i);
+    expect(performance.now() - start).toBeLessThan(2000);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Supported Uint8Array and Buffer binary bodies remain accepted.
+    const sink: { init?: RequestInit } = {};
+    const fetcher = fakeSafeFetch(cannedResponse('ok', {}), sink);
+    const bytes = new Uint8Array([1, 2, 3]);
+    await expect(
+      performPluginFetch('https://api.example.com/upload', { method: 'POST', body: bytes }, { fetch: fetcher }),
+    ).resolves.toMatchObject({ ok: true });
+    expect(sink.init?.body).toBe(bytes);
+
+    const buf = Buffer.from('hello');
+    await expect(
+      performPluginFetch('https://api.example.com/upload', { method: 'POST', body: buf }, { fetch: fetcher }),
+    ).resolves.toMatchObject({ ok: true });
+    expect(sink.init?.body).toBe(buf);
+  });
+
+  it('aborts a live local HTTP request when the external AbortSignal aborts', async () => {
+    let requestReceived!: () => void;
+    let serverClosed!: () => void;
+    const onRequestReceived = new Promise<void>(resolve => (requestReceived = resolve));
+    const onServerClosed = new Promise<void>(resolve => (serverClosed = resolve));
+
+    const server = http.createServer(req => {
+      requestReceived();
+      req.on('close', () => serverClosed());
+      // Intentionally hang without writing headers so only abort terminates the request.
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+    const controller = new AbortController();
+
+    try {
+      const fetchPromise = performPluginFetch(
+        `http://127.0.0.1:${port}/hang`,
+        { timeoutMs: 30_000 },
+        {
+          fetch: (url, init, use) => withSafeFetch(url, init, use, { guard: false }),
+          signal: controller.signal,
+        },
+      );
+
+      await onRequestReceived;
+      controller.abort(new Error('capability timed out'));
+
+      await expect(fetchPromise).rejects.toThrow();
+      await onServerClosed;
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
 });
 
 describe('effectiveNetAllow', () => {
-  it('adds the host of each named config URL to the static allowlist', () => {
+  it('adds the https origin of each named config URL to the static allowlist', () => {
     expect(effectiveNetAllow(['api.static.com'], ['baseUrl'], { baseUrl: 'https://chat.acme.com' })).toEqual([
       'api.static.com',
-      'chat.acme.com',
+      'https://chat.acme.com:443',
     ]);
+  });
+  it('grants a config host over https on its configured port only', () => {
+    const allow = effectiveNetAllow([], ['baseUrl'], { baseUrl: 'https://chat.example.com' });
+    expect(isNetHostAllowed(allow, 'https://chat.example.com/api')).toBe(true);
+    expect(isNetHostAllowed(allow, 'https://chat.example.com:443/api')).toBe(true);
+    expect(isNetHostAllowed(allow, 'http://chat.example.com/')).toBe(false);
+    expect(isNetHostAllowed(allow, 'http://chat.example.com:6379/')).toBe(false);
+    expect(isNetHostAllowed(allow, 'https://chat.example.com:6379/')).toBe(false);
+
+    const withPort = effectiveNetAllow([], ['baseUrl'], { baseUrl: 'https://host.com:8443' });
+    expect(isNetHostAllowed(withPort, 'https://host.com:8443/x')).toBe(true);
+    expect(isNetHostAllowed(withPort, 'https://host.com/x')).toBe(false);
+    expect(isNetHostAllowed(withPort, 'http://host.com:8443/x')).toBe(false);
   });
   it('ignores missing / non-string / non-https / credentialed config values', () => {
     expect(effectiveNetAllow([], ['baseUrl'], {})).toEqual([]);
@@ -142,6 +338,11 @@ describe('effectiveNetAllow', () => {
     expect(effectiveNetAllow([], ['baseUrl'], { baseUrl: 'https://*' })).toEqual([]); // bare '*' would open all hosts
     expect(effectiveNetAllow([], ['baseUrl'], { baseUrl: 'https://%2A' })).toEqual([]); // encoded '*' too
     expect(effectiveNetAllow([], ['baseUrl'], { baseUrl: 'https://*:443/x' })).toEqual([]);
-    expect(effectiveNetAllow([], ['baseUrl'], { baseUrl: 'https://host.com:8443' })).toEqual(['host.com:8443']);
+    expect(effectiveNetAllow([], ['baseUrl'], { baseUrl: 'https://host.com:8443' })).toEqual(['https://host.com:8443']);
+  });
+
+  it('matches uppercase entries in net.allow case-insensitively', () => {
+    expect(isNetHostAllowed(['API.Example.COM'], 'https://api.example.com/v1')).toBe(true);
+    expect(isNetHostAllowed(['HTTPS://API.Example.COM:443'], 'https://api.example.com/v1')).toBe(true);
   });
 });

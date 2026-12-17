@@ -1,3 +1,5 @@
+import { resolvePositiveIntEnv } from '../common/utils/env-int';
+
 /**
  * HTTP server timeout configuration + a pure applicator.
  *
@@ -12,6 +14,14 @@ export interface HttpTimeoutConfig {
   headersTimeoutMs: number;
   /** Idle keep-alive duration between requests on one connection (Node's `server.keepAliveTimeout`). */
   keepAliveTimeoutMs: number;
+}
+
+/**
+ * REQUEST_TIMEOUT_MS as configured, defaulting to Node's 300 s. Shared by the server config and the
+ * in-flight body budget, which paces declared bodies against the same timeout.
+ */
+export function resolveRequestTimeoutMs(raw: string | undefined): number {
+  return resolvePositiveIntEnv(raw, 300000);
 }
 
 /** The values actually written, after any normalization. */

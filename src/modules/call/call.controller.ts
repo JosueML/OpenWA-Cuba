@@ -4,7 +4,8 @@ import { CallAckResponseDto } from './dto/call-response.dto';
 import { CreateCallLinkDto } from './dto/create-call-link.dto';
 import { CallLinkResponseDto } from './dto/call-link-response.dto';
 import { CallService } from './call.service';
-import { RequireRole } from '../auth/decorators/auth.decorators';
+import { Capability, RequireRole } from '../auth/decorators/auth.decorators';
+import { ApiKeyCapability } from '../auth/api-key-permissions';
 import { ApiKeyRole } from '../auth/entities/api-key.entity';
 import { ENGINE_NOT_READY_409 } from '../../common/openapi/engine-status-responses';
 
@@ -13,6 +14,7 @@ import { ENGINE_NOT_READY_409 } from '../../common/openapi/engine-status-respons
 export class CallController {
   constructor(private readonly callService: CallService) {}
 
+  @Capability(ApiKeyCapability.CALLS_MANAGE)
   @Post('link')
   @RequireRole(ApiKeyRole.OPERATOR)
   @HttpCode(HttpStatus.OK)
@@ -21,12 +23,6 @@ export class CallController {
   @ApiResponse({ status: 200, description: 'The generated link', type: CallLinkResponseDto })
   @ApiResponse({ status: 400, description: 'Session is not started, or an invalid type / startTime' })
   @ApiResponse({ status: 403, description: 'WhatsApp generated no link for this request' })
-  @ApiResponse({
-    status: 503,
-    description:
-      'WhatsApp did not answer within the request budget. The link may or may not have been created — ' +
-      'the gateway stopped waiting for a reply that never came.',
-  })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   async createLink(
     @Param('sessionId') sessionId: string,
@@ -36,6 +32,7 @@ export class CallController {
     return { link };
   }
 
+  @Capability(ApiKeyCapability.CALLS_MANAGE)
   @Post(':callId/reject')
   @RequireRole(ApiKeyRole.OPERATOR)
   @HttpCode(HttpStatus.OK)
@@ -45,6 +42,7 @@ export class CallController {
   @ApiResponse({ status: 200, description: 'Call rejected', type: CallAckResponseDto })
   @ApiResponse({ status: 400, description: 'Session is not started' })
   @ApiResponse({ status: 404, description: 'Call not found or no longer ringing' })
+  @ApiResponse({ status: 501, description: 'The active engine cannot reject a call (whatsapp-web.js)' })
   @ApiResponse({
     status: 503,
     description:

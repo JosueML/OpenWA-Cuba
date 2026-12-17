@@ -4,6 +4,7 @@ import { DataSource, getMetadataArgsStorage } from 'typeorm';
 import { EXPORT_TABLES, EXPORT_TABLE_EXCLUSIONS } from './export-tables';
 import { TABLE_IMPORTERS } from './table-importers';
 import { InfraDataService } from './infra-data.service';
+import { readExport } from '../../../test/helpers/read-export';
 
 /**
  * The backup parity guard. The export registry is the one place the table set may be decided, and
@@ -39,8 +40,8 @@ const DATA_ENTITY_ROOTS = [
   'modules/status-store',
   'modules/automation',
 ];
-// The main-connection (auth/audit) roots; their tables are not this endpoint's payload.
-const MAIN_ENTITY_ROOTS = ['modules/auth', 'modules/audit'];
+// The main-connection (auth, audit, shared plugin state) roots; their tables are not this endpoint's payload.
+const MAIN_ENTITY_ROOTS = ['modules/auth', 'modules/audit', 'core/plugins'];
 
 type Connection = 'data' | 'main' | 'unclassified';
 
@@ -48,6 +49,8 @@ interface EntityFile {
   file: string;
   connection: Connection;
   tables: string[];
+  /** Of those, the tables carrying an FK to sessions. */
+  sessionFkTables: string[];
 }
 
 function findEntityFiles(dir: string, found: string[] = []): string[] {
@@ -92,12 +95,23 @@ async function loadEntityFiles(): Promise<EntityFile[]> {
   });
   await ds.initialize();
   const tableOf = new Map<unknown, string>(ds.entityMetadatas.map(metadata => [metadata.target, metadata.tableName]));
+  const sessionFkTables = new Set(
+    ds.entityMetadatas
+      .filter(metadata => metadata.foreignKeys.some(fk => fk.referencedTablePath === 'sessions'))
+      .map(metadata => metadata.tableName),
+  );
   await ds.destroy();
-  return discovered.map(entry => ({
-    file: entry.file,
-    connection: classify(entry.file),
-    tables: entry.classes.map(cls => tableOf.get(cls)).filter((table): table is string => typeof table === 'string'),
-  }));
+  return discovered.map(entry => {
+    const tables = entry.classes
+      .map(cls => tableOf.get(cls))
+      .filter((table): table is string => typeof table === 'string');
+    return {
+      file: entry.file,
+      connection: classify(entry.file),
+      tables,
+      sessionFkTables: tables.filter(table => sessionFkTables.has(table)),
+    };
+  });
 }
 
 /** Top-level property names of a published schema, read from the committed OpenAPI contract. */
@@ -153,6 +167,13 @@ describe('export-tables registry: every data-DB entity table has a backup decisi
     expect(stale).toEqual([]);
   });
 
+  it('flags exactly the tables with an FK to sessions, so the export drops their orphaned rows', () => {
+    const flagged = EXPORT_TABLES.filter(entry => entry.sessionFk).map(entry => entry.table);
+    const withFk = entityFiles.filter(f => f.connection === 'data').flatMap(f => f.sessionFkTables);
+    expect(flagged.sort()).toEqual(withFk.sort());
+    expect(flagged.length).toBeGreaterThan(0);
+  });
+
   it('exports and imports the same tables in the same FK-safe order', () => {
     expect(EXPORT_TABLES.map(entry => entry.key)).toEqual(TABLE_IMPORTERS.map(importer => importer.key));
   });
@@ -185,7 +206,7 @@ describe('InfraDataService.exportData validates the registry against live entity
         .filter(table => table !== 'messages')
         .map(tableName => ({ tableName })),
     };
-    await expect(build(ds).exportData()).rejects.toThrow(/entity metadata does not know it/);
+    await expect(readExport(build(ds).exportData())).rejects.toThrow(/entity metadata does not know it/);
     expect(query).not.toHaveBeenCalled(); // refused BEFORE a single table was read
   });
 
@@ -195,7 +216,29 @@ describe('InfraDataService.exportData validates the registry against live entity
       query,
       entityMetadatas: [...registryTables(), 'shiny_new_table'].map(tableName => ({ tableName })),
     };
-    await expect(build(ds).exportData()).rejects.toThrow(/no backup decision/);
+    await expect(readExport(build(ds).exportData())).rejects.toThrow(/no backup decision/);
     expect(query).not.toHaveBeenCalled();
+  });
+});
+
+describe('the import clears every re-inserted table that DELETE FROM sessions cannot cascade', () => {
+  const src = readFileSync(join(__dirname, 'infra-data.service.ts'), 'utf8');
+  const sessionsDelete = src.indexOf("deleteRows('sessions')");
+  // These tables carry no FK to sessions (a sessionId, where present, is provenance, not a foreign
+  // key), so the import's delete of the sessions never reaches them. They are re-inserted from the
+  // archive, so without an explicit clear a restore onto an instance that already holds their rows
+  // collides on PK and the all-or-nothing gate rolls the whole import back (the exact restore-onto-self
+  // flow). The set is derived from the registry, so a new table is covered without editing this spec.
+  const uncascaded = EXPORT_TABLES.filter(entry => !entry.sessionFk && entry.table !== 'sessions').map(e => e.table);
+
+  it('finds the sessions delete and at least one uncascaded table', () => {
+    expect(sessionsDelete).toBeGreaterThan(-1);
+    expect(uncascaded).toContain('lid_mappings');
+  });
+
+  it.each(uncascaded)('clears %s before the sessions delete', table => {
+    const clear = src.indexOf(`clearTable('${table}')`);
+    expect(clear).toBeGreaterThan(-1);
+    expect(clear).toBeLessThan(sessionsDelete);
   });
 });

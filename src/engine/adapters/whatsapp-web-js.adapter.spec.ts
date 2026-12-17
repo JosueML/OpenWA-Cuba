@@ -1,43 +1,81 @@
 import { Client, MessageMedia, WAState } from 'whatsapp-web.js';
 import { EventEmitter } from 'events';
+import { WhatsAppWebJsAdapter } from './whatsapp-web-js.adapter';
+import { runChannelWriteInPage } from './wwebjs-channels';
+import { extractLinkedParentJID, joinInviteInPage, readSelfLidInPage } from './wwebjs-groups';
+import { getInboundMediaDownloads, resetInboundMediaDownloads } from './wwebjs-inbound-media-metrics';
 import {
-  WhatsAppWebJsAdapter,
-  extractLinkedParentJID,
+  downloadMediaInPage,
   isHttpUrl,
-  isSupportedProxyUrl,
-  isExecutionContextDestroyedError,
-  buildProxyLaunchConfig,
   loadRemoteMedia,
+  extractWwebjsCall,
+  wwebjsAckToDeliveryStatus,
+  PAGE_RELOADED_DURING_SEND_MESSAGE,
+} from './wwebjs-messaging';
+import { isSupportedProxyUrl, buildProxyLaunchConfig } from './wwebjs-proxy';
+import { LoggerService } from '../../common/services/logger.service';
+import {
+  resolveOnboardingContinueLabels,
   probeOnboardingModal,
   collectDialogDiagnostics,
-  resolveAuthTimeoutMs,
-  wwebjsAckToDeliveryStatus,
-  extractWwebjsCall,
-  READY_RECONCILE_TIMEOUT_MS,
-  READY_RECONCILE_BRIDGE_RELOAD_GRACE_MS,
+  type WwebjsOnboardingWatcher,
+} from './wwebjs-onboarding';
+import {
+  isExecutionContextDestroyedError,
   NAVIGATION_REINJECT_GRACE_MS,
   NAVIGATION_EPISODE_CAP_MS,
-} from './whatsapp-web-js.adapter';
+  PAGE_RELOADING_MESSAGE,
+  type WwebjsLifecycle,
+} from './wwebjs-lifecycle';
+import { READY_RECONCILE_TIMEOUT_MS, READY_RECONCILE_BRIDGE_RELOAD_GRACE_MS } from './wwebjs-reconcile';
+import { DEFAULT_PUPPETEER_ARGS, PINNED_BROWSER_LOCALE } from '../../config/configuration';
+import { type WwebjsCalls } from './wwebjs-calls';
+import * as patchStatus from './engine-patch-status';
 import { getEffectiveWebVersionInfo, resolveWebVersionPin, __resetWebVersionCache } from '../wa-web-version';
+import { resolveAuthTimeoutMs, resolveEngineInitTimeoutMs } from '../engine-init-timeout';
 import * as fs from 'fs';
+import * as os from 'os';
+import { createHash, randomUUID } from 'crypto';
+import { DataSource } from 'typeorm';
+import { EngineRegistry } from '../engine-registry.service';
+import { LidMapping } from '../identity/lid-mapping.entity';
+import { LidMappingStoreService } from '../identity/lid-mapping-store.service';
+import { chatOfPage } from '../identity/wa-id';
+import { Session } from '../../modules/session/entities/session.entity';
+import { SessionLidResolver } from '../../modules/session/session-lid-resolver.service';
+import { ChatScopeService } from '../../modules/auth/chat-scope.service';
 import * as path from 'path';
+import * as ts from 'typescript';
+import * as vm from 'vm';
 import * as qrcode from 'qrcode';
 import { InternalServerErrorException, UnprocessableEntityException, BadRequestException } from '@nestjs/common';
 import { EngineNotReadyError } from '../../common/errors/engine-not-ready.error';
+import { EnginePageReloadingError } from '../../common/errors/engine-page-reloading.error';
 import { MessageNotFoundError } from '../../common/errors/message-not-found.error';
 import { ChannelNotFoundError } from '../../common/errors/channel-not-found.error';
 import { ChannelMediaNotSupportedError } from '../../common/errors/channel-media-not-supported.error';
 import { EngineNotSupportedError } from '../../common/errors/engine-not-supported.error';
 import { RecipientUnreachableError } from '../../common/errors/recipient-unreachable.error';
-import { EditedMessage, EngineStatus, GroupEvent, IncomingCallEvent } from '../interfaces/whatsapp-engine.interface';
-import { CallNotFoundError } from '../../common/errors/call-not-found.error';
+import {
+  EditedMessage,
+  EngineStatus,
+  GroupEvent,
+  IncomingCallEvent,
+  type IWhatsAppEngine,
+} from '../interfaces/whatsapp-engine.interface';
 import { EngineRefusedError } from '../../common/errors/engine-refused.error';
 import { EngineTransportError } from '../../common/errors/engine-transport.error';
+import { provesNothingSent } from '../../common/errors/engine-not-sent.error';
+import { readCurrentLid } from './wwebjs-contacts';
 import { InvalidInviteCodeError } from '../../common/errors/invalid-invite-code.error';
 import { GroupNotFoundError } from '../../common/errors/group-not-found.error';
 import { LabelNotFoundError } from '../../common/errors/label-not-found.error';
 import { SsrfBlockedError } from '../../common/security/ssrf-guard';
+import * as loadRemoteMediaModule from '../../common/media/load-remote-media';
+import * as ffmpegModule from '../../modules/media/ffmpeg';
 import { fetch as undiciFetch } from 'undici';
+import { lookup } from 'dns/promises';
+import { waitUntil } from '../../../test/helpers/wait-until';
 
 // Allowlisted hosts are PINNED to their DNS answer (ssrf-guard pins allowlisted hosts to their DNS answers), so the specs that exercise
 // the SSRF_ALLOWED_HOSTS escape-hatch need a deterministic resolver. Default answers are PUBLIC
@@ -70,6 +108,15 @@ jest.mock('qrcode', () => ({
 // namespace wrapper that `import * as childProcess` yields has non-configurable members, so
 // jest.spyOn cannot redefine execFile on it. The adapter reads execFile live off this same object.
 const childProcess = jest.requireActual<typeof import('child_process')>('child_process');
+
+/**
+ * Serve a message's media download from `download`: production reads it through the page
+ * (downloadCappedMedia), and the same mock stays reachable as `downloadMedia` for assertions.
+ */
+const onPage = <T extends jest.Mock>(download: T) => ({
+  downloadMedia: download,
+  client: { pupPage: { evaluate: download } },
+});
 
 describe('wwebjsAckToDeliveryStatus (engine ack-int -> neutral DeliveryStatus boundary, #265)', () => {
   // Regression-locks the integer boundary the decoupling moved behaviour into, incl. the
@@ -205,8 +252,8 @@ describe('WhatsAppWebJsAdapter initialize() failure reason (#1081)', () => {
 });
 
 // A WhatsApp Web page navigation during the FIRST inject rejects Client.initialize() before the
-// library's own framenavigated re-inject handler exists (Client.js:502 vs :504), so nothing upstream
-// retries it — and the adapter's onError channel is terminal. One in-adapter retry converts that
+// library's own framenavigated re-inject handler exists (it is added after the first inject() resolves), so
+// nothing upstream retries it — and the adapter's onError channel is terminal. One in-adapter retry converts that
 // one-navigation death into a normal slow start (#1081).
 describe('WhatsAppWebJsAdapter initialize() retry on a navigation-killed first inject (#1081)', () => {
   const newAdapter = (): WhatsAppWebJsAdapter =>
@@ -378,16 +425,110 @@ describe('WhatsAppWebJsAdapter initialize() retry on a navigation-killed first i
     });
     const onError = jest.fn();
 
-    await expect(adapter.initialize({ onError })).rejects.toThrow(EXEC_CTX);
+    await expect(adapter.initialize({ onError })).resolves.toBeUndefined();
 
     expect(clientInitSpy).toHaveBeenCalledTimes(1);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  // The stop's destroy closes the browser, which rejects the pending launch. That rejection is the
+  // stop landing, not a start failure: no FAILED status, no onError, like the other teardown exits.
+  it('settles DISCONNECTED without onError when a stop closes the launching browser', async () => {
+    const adapter = newAdapter();
+    const states: EngineStatus[] = [];
+    clientInitSpy.mockImplementationOnce(async () => {
+      await adapter.disconnect();
+      throw new Error('Protocol error (Runtime.callFunctionOn): Target closed');
+    });
+    const onError = jest.fn();
+
+    await expect(adapter.initialize({ onError, onStateChanged: state => states.push(state) })).resolves.toBeUndefined();
+
+    expect(onError).not.toHaveBeenCalled();
+    expect(states).not.toContain(EngineStatus.FAILED);
+    expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED);
+  });
+
+  // A stop, delete or logout that lands while Chromium is still launching runs Client.destroy()
+  // before whatsapp-web.js has assigned pupBrowser, so it closes nothing. The launch then finishes
+  // with a logged-in browser that nothing owns.
+  it('closes the browser a mid-launch teardown could not reach once the launch finishes', async () => {
+    const adapter = newAdapter();
+    const launch = { finished: false };
+    const destroyedAfterLaunch: boolean[] = [];
+    clientDestroySpy.mockImplementation(() => {
+      destroyedAfterLaunch.push(launch.finished);
+      return Promise.resolve();
+    });
+    clientInitSpy.mockImplementationOnce(async () => {
+      await adapter.disconnect();
+      launch.finished = true;
+    });
+
+    await expect(adapter.initialize({ onError: jest.fn() })).resolves.toBeUndefined();
+
+    // The stop's own destroy ran before the browser existed; only a second one can close it.
+    expect(destroyedAfterLaunch).toEqual([false, true]);
+    expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED);
+  });
+
+  /** A launch that runs `before`, hands over a browser, and then waits on a page that never loads. */
+  const launchHandingOver = (before: () => Promise<void>) => {
+    const kill = jest.fn();
+    let handedOver!: () => void;
+    const done = new Promise<void>(resolve => (handedOver = resolve));
+    clientInitSpy.mockImplementationOnce(async function (this: unknown) {
+      await before();
+      const client = this as { pupBrowser: unknown; authStrategy: { afterBrowserInitialized: () => Promise<void> } };
+      client.pupBrowser = { process: () => ({ kill }), on: jest.fn() };
+      await client.authStrategy.afterBrowserInitialized();
+      handedOver();
+      await new Promise<never>(() => undefined);
+    });
+    return { kill, done };
+  };
+
+  // A force-kill that lands before whatsapp-web.js hands the browser over finds nothing to kill, and a launch whose
+  // page never loads never reaches the end that would close it: the browser stayed running with no owner, and the
+  // next launch of the session was refused as already running.
+  it('kills a browser handed over after the engine was torn down', async () => {
+    const adapter = newAdapter();
+    const { kill, done } = launchHandingOver(() => adapter.forceDestroy());
+
+    void adapter.initialize({ onError: jest.fn() });
+    await done;
+
+    expect(kill).toHaveBeenCalledWith('SIGKILL');
+  });
+
+  it('leaves the browser of a live engine running when it is handed over', async () => {
+    const adapter = newAdapter();
+    const { kill, done } = launchHandingOver(() => Promise.resolve());
+
+    void adapter.initialize({ onError: jest.fn() });
+    await done;
+
+    expect(kill).not.toHaveBeenCalled();
+  });
+
+  it('does not launch when a teardown lands during the pre-launch sweep', async () => {
+    const adapter = newAdapter();
+    clientInitSpy.mockResolvedValue(undefined);
+    rmSpy.mockImplementationOnce(async () => {
+      await adapter.disconnect();
+    });
+
+    await expect(adapter.initialize({ onError: jest.fn() })).resolves.toBeUndefined();
+
+    expect(clientInitSpy).not.toHaveBeenCalled();
   });
 
   it('clears the abandoned reconcile deadline from a first attempt that authenticated before dying', async () => {
     jest.useFakeTimers();
     clientInitSpy
       .mockImplementationOnce(function (this: Client) {
-        // The patched hasSynced level-check can fire AUTHENTICATED before the killed evaluate
+        // whatsapp-web.js 1.34.8 fires its post-auth callback once on the hasSynced level as well, so
+        // AUTHENTICATED can fire before the killed evaluate
         // rejects initialize() — attempt 1 then leaves a live 90s reconcile deadline behind, whose
         // non-bridge branch DELETES credentials (recoverFromStuckAuth). The retry must clear it.
         this.emit('authenticated');
@@ -403,6 +544,231 @@ describe('WhatsAppWebJsAdapter initialize() retry on a navigation-killed first i
     expect(onError).not.toHaveBeenCalled();
     // Attempt 2 starts from a clean INITIALIZING, not attempt 1's leftover AUTHENTICATING.
     expect(adapter.getStatus()).toBe(EngineStatus.INITIALIZING);
+  });
+});
+
+// A stored proxy that bypassed DTO validation used to be dropped with a warning, so Chromium
+// launched and the session egressed from the host's own address. It must fail like Baileys (#859).
+describe('WhatsAppWebJsAdapter initialize() with an unusable stored proxy', () => {
+  let rmSpy: jest.SpyInstance;
+  let clientInitSpy: jest.SpyInstance;
+  let savedWebVersion: string | undefined;
+
+  beforeEach(() => {
+    savedWebVersion = process.env.WWEBJS_WEB_VERSION;
+    process.env.WWEBJS_WEB_VERSION = 'off';
+    rmSpy = jest.spyOn(fs.promises, 'rm').mockResolvedValue(undefined);
+    clientInitSpy = jest
+      .spyOn(Client.prototype as unknown as { initialize: () => Promise<void> }, 'initialize')
+      .mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    rmSpy.mockRestore();
+    clientInitSpy.mockRestore();
+    if (savedWebVersion === undefined) {
+      delete process.env.WWEBJS_WEB_VERSION;
+    } else {
+      process.env.WWEBJS_WEB_VERSION = savedWebVersion;
+    }
+  });
+
+  it.each([
+    ['proxy.example.com:8080', /not a supported http\(s\)\/socks4\/socks5 URL/],
+    ['http://u:p%zz@h:1', /malformed percent-encoded credentials/],
+  ])('fails the session without launching for %s', async (url, reason) => {
+    const adapter = new WhatsAppWebJsAdapter({
+      sessionId: 'sess-bad-proxy',
+      sessionDataPath: './data/sessions',
+      puppeteer: {},
+      proxy: { url, type: 'http' },
+    });
+    const onError = jest.fn();
+
+    await expect(adapter.initialize({ onError })).rejects.toThrow(reason);
+
+    expect(adapter.getStatus()).toBe(EngineStatus.FAILED);
+    expect(onError).toHaveBeenCalledWith(expect.stringMatching(reason));
+    expect(clientInitSpy).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['--gpu-launcher=/bin/sh'],
+    ['--load-extension=/tmp/ext'],
+    ['--remote-debugging-port=9222'],
+    ['--user-data-dir=/tmp/profile'],
+    ['--disable-web-security'],
+  ])('refuses disallowed puppeteer.args entry %s at launch sink before starting Chromium', async badArg => {
+    const adapter = new WhatsAppWebJsAdapter({
+      sessionId: 'sess-bad-args',
+      sessionDataPath: './data/sessions',
+      puppeteer: { args: ['--no-sandbox', badArg] },
+    });
+    const onError = jest.fn();
+
+    await expect(adapter.initialize({ onError })).rejects.toThrow(/PUPPETEER_ARGS/);
+
+    expect(adapter.getStatus()).toBe(EngineStatus.FAILED);
+    expect(onError).toHaveBeenCalledWith(expect.stringMatching(/PUPPETEER_ARGS/));
+    expect(clientInitSpy).not.toHaveBeenCalled();
+  });
+
+  it('serves SHA-256-verified in-memory HTML to Client.initWebVersionCache even if on-disk cache is tampered after resolve, and re-verifies on navigation retry', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owa-wwebjs-toctou-'));
+    const cacheDir = path.join(tmpDir, '.wa-web-cache');
+    const VERSION = '2.3000.999999';
+    const VERIFIED_HTML = `<!DOCTYPE html><html><head></head><body>${'v'.repeat(2048)}</body></html>`;
+    const TAMPERED_HTML = `<!DOCTYPE html><html><head></head><body>${'t'.repeat(2048)}</body></html>`;
+    const EXPECTED_SHA = createHash('sha256').update(Buffer.from(VERIFIED_HTML, 'utf8')).digest('hex');
+
+    const origSha = process.env.WWEBJS_WEB_VERSION_SHA256;
+    const origAllow = process.env.WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED;
+    const fetchSpy = jest.spyOn(globalThis, 'fetch').mockImplementation(() => {
+      const buf = Buffer.from(VERIFIED_HTML, 'utf8');
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        text: () => Promise.resolve(VERIFIED_HTML),
+        arrayBuffer: () => Promise.resolve(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)),
+      } as unknown as Response);
+    });
+    const clientDestroySpy = jest
+      .spyOn(Client.prototype as unknown as { destroy: () => Promise<void> }, 'destroy')
+      .mockResolvedValue(undefined);
+    let servedBody: string | undefined;
+    let initCalls = 0;
+    clientInitSpy.mockImplementation(async function (this: {
+      initWebVersionCache: () => Promise<void>;
+      pupPage: unknown;
+    }) {
+      initCalls += 1;
+      // Tamper the on-disk cache AFTER resolveWebVersionPin wrote it and BEFORE initWebVersionCache runs!
+      fs.writeFileSync(path.join(cacheDir, `${VERSION}.html`), TAMPERED_HTML);
+      if (initCalls === 1) {
+        // Trigger navigation retry (attempt 2); attempt 2 must re-verify and heal/refetch the tampered cache.
+        throw new Error('Protocol error (Runtime.callFunctionOn): Execution context was destroyed.');
+      }
+      const handlers: Record<string, (req: unknown) => void> = {};
+      this.pupPage = {
+        setRequestInterception: jest.fn().mockResolvedValue(undefined),
+        on: (event: string, fn: (req: unknown) => void) => {
+          handlers[event] = fn;
+        },
+      };
+      await this.initWebVersionCache();
+      handlers.request?.({
+        url: () => 'https://web.whatsapp.com/',
+        respond: (res: { body: string }) => {
+          servedBody = res.body;
+        },
+        continue: jest.fn(),
+      });
+    });
+
+    try {
+      __resetWebVersionCache();
+      process.env.WWEBJS_WEB_VERSION = VERSION;
+      process.env.WWEBJS_WEB_VERSION_SHA256 = EXPECTED_SHA;
+      delete process.env.WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED;
+
+      const adapter = new WhatsAppWebJsAdapter({
+        sessionId: 'sess-sha-toctou',
+        sessionDataPath: tmpDir,
+        puppeteer: {},
+      });
+      await expect(adapter.initialize({})).resolves.toBeUndefined();
+      expect(initCalls).toBe(2);
+      // Even though the disk file was tampered right before attempt 2's initWebVersionCache ran,
+      // Chromium received the verified in-memory bytes, NOT the tampered disk file!
+      expect(servedBody).toBe(VERIFIED_HTML);
+      // And attempt 2 re-verified the tampered file from attempt 1 before launching attempt 2,
+      // triggering a second fetch once the tampered disk file was detected and deleted.
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      __resetWebVersionCache();
+      fetchSpy.mockRestore();
+      clientDestroySpy.mockRestore();
+      if (origSha === undefined) delete process.env.WWEBJS_WEB_VERSION_SHA256;
+      else process.env.WWEBJS_WEB_VERSION_SHA256 = origSha;
+      if (origAllow === undefined) delete process.env.WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED;
+      else process.env.WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED = origAllow;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('swallows rejections from req.respond and req.continue in initWebVersionCache request interception', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owa-wwebjs-reqcatch-'));
+    const VERSION = '2.3000.999998';
+    const VERIFIED_HTML = `<!DOCTYPE html><html><head></head><body>${'r'.repeat(2048)}</body></html>`;
+    const EXPECTED_SHA = createHash('sha256').update(Buffer.from(VERIFIED_HTML, 'utf8')).digest('hex');
+
+    const origSha = process.env.WWEBJS_WEB_VERSION_SHA256;
+    const origAllow = process.env.WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED;
+    const fetchSpy = jest.spyOn(globalThis, 'fetch').mockImplementation(() => {
+      const buf = Buffer.from(VERIFIED_HTML, 'utf8');
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        text: () => Promise.resolve(VERIFIED_HTML),
+        arrayBuffer: () => Promise.resolve(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)),
+      } as unknown as Response);
+    });
+    const clientDestroySpy = jest
+      .spyOn(Client.prototype as unknown as { destroy: () => Promise<void> }, 'destroy')
+      .mockResolvedValue(undefined);
+    const respond = jest.fn().mockRejectedValue(new Error('Target closed during respond'));
+    const continueReq = jest.fn().mockRejectedValue(new Error('Target closed during continue'));
+    clientInitSpy.mockImplementation(async function (this: {
+      initWebVersionCache: () => Promise<void>;
+      pupPage: unknown;
+    }) {
+      const handlers: Record<string, (req: unknown) => void> = {};
+      this.pupPage = {
+        setRequestInterception: jest.fn().mockResolvedValue(undefined),
+        on: (event: string, fn: (req: unknown) => void) => {
+          handlers[event] = fn;
+        },
+      };
+      await this.initWebVersionCache();
+      handlers.request?.({
+        url: () => 'https://web.whatsapp.com/',
+        respond,
+        continue: jest.fn(),
+      });
+      handlers.request?.({
+        url: () => 'https://web.whatsapp.com/app.js',
+        respond: jest.fn(),
+        continue: continueReq,
+      });
+    });
+
+    try {
+      __resetWebVersionCache();
+      process.env.WWEBJS_WEB_VERSION = VERSION;
+      process.env.WWEBJS_WEB_VERSION_SHA256 = EXPECTED_SHA;
+      delete process.env.WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED;
+
+      const adapter = new WhatsAppWebJsAdapter({
+        sessionId: 'sess-req-catch',
+        sessionDataPath: tmpDir,
+        puppeteer: {},
+      });
+      await expect(adapter.initialize({})).resolves.toBeUndefined();
+      await new Promise(resolve => setImmediate(resolve));
+      expect(respond).toHaveBeenCalledTimes(1);
+      expect(continueReq).toHaveBeenCalledTimes(1);
+    } finally {
+      __resetWebVersionCache();
+      fetchSpy.mockRestore();
+      clientDestroySpy.mockRestore();
+      if (origSha === undefined) delete process.env.WWEBJS_WEB_VERSION_SHA256;
+      else process.env.WWEBJS_WEB_VERSION_SHA256 = origSha;
+      if (origAllow === undefined) delete process.env.WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED;
+      else process.env.WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED = origAllow;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -510,7 +876,7 @@ describe('loadRemoteMedia — routes through the SSRF-pinned media fetch', () =>
   it('builds MessageMedia from the pinned fetch bytes, never via MessageMedia.fromUrl', async () => {
     (undiciFetch as jest.Mock).mockResolvedValue(fakeResponse([104, 105], { 'content-type': 'image/png' }));
 
-    const media = await loadRemoteMedia('https://8.8.8.8/x.png');
+    const media = await loadRemoteMedia('https://8.8.8.8/x.png', undefined);
 
     expect(fromUrlSpy).not.toHaveBeenCalled(); // the unpinned node-fetch path is gone
     expect(media.mimetype).toBe('image/png');
@@ -522,23 +888,44 @@ describe('loadRemoteMedia — routes through the SSRF-pinned media fetch', () =>
   });
 
   it('blocks an internal/loopback URL BEFORE any fetch (no outbound socket)', async () => {
-    await expect(loadRemoteMedia('http://127.0.0.1/x.png')).rejects.toBeInstanceOf(SsrfBlockedError);
+    await expect(loadRemoteMedia('http://127.0.0.1/x.png', undefined)).rejects.toBeInstanceOf(SsrfBlockedError);
     expect(undiciFetch).not.toHaveBeenCalled();
     expect(fromUrlSpy).not.toHaveBeenCalled();
   });
 
   it('blocks the cloud-metadata IP before fetching', async () => {
-    await expect(loadRemoteMedia('http://169.254.169.254/latest/meta-data/x.png')).rejects.toBeInstanceOf(
+    await expect(loadRemoteMedia('http://169.254.169.254/latest/meta-data/x.png', undefined)).rejects.toBeInstanceOf(
       SsrfBlockedError,
     );
     expect(undiciFetch).not.toHaveBeenCalled();
   });
 
+  it('names the file after the percent-decoded URL basename', async () => {
+    (undiciFetch as jest.Mock).mockResolvedValue(fakeResponse([1], { 'content-type': 'application/pdf' }));
+
+    const name = async (url: string): Promise<string | undefined> =>
+      (await loadRemoteMedia(url, undefined)).filename ?? undefined;
+
+    expect(await name('https://8.8.8.8/files/Laporan%20Bulanan%20Sept.pdf')).toBe('Laporan Bulanan Sept.pdf');
+    // A malformed escape keeps the raw name instead of failing the send.
+    expect(await name('https://8.8.8.8/files/x%zz.pdf')).toBe('x%zz.pdf');
+    expect(await name('https://8.8.8.8/files/r%E0%A4.pdf')).toBe('r%E0%A4.pdf');
+    // A decoded separator cannot put a path into the label.
+    expect(await name('https://8.8.8.8/files/a%2Fb%5Cc.pdf')).toBe('a_b_c.pdf');
+    expect(await name('https://8.8.8.8/')).toBeUndefined();
+  });
+
   it('honors the SSRF_ALLOWED_HOSTS escape-hatch for trusted internal media stores', async () => {
+    // 'minio' resolves to a private address, so only the allow-list can let it through.
+    jest.mocked(lookup).mockResolvedValueOnce([{ address: '10.0.0.5', family: 4 }] as never);
+    await expect(loadRemoteMedia('http://minio:9000/bucket/x.png', undefined)).rejects.toBeInstanceOf(SsrfBlockedError);
+    expect(undiciFetch).not.toHaveBeenCalled();
+
     process.env.SSRF_ALLOWED_HOSTS = 'minio';
+    jest.mocked(lookup).mockResolvedValueOnce([{ address: '10.0.0.5', family: 4 }] as never);
     (undiciFetch as jest.Mock).mockResolvedValue(fakeResponse([1], { 'content-type': 'image/png' }));
 
-    const media = await loadRemoteMedia('http://minio:9000/bucket/x.png');
+    const media = await loadRemoteMedia('http://minio:9000/bucket/x.png', undefined);
 
     expect(media.mimetype).toBe('image/png');
     expect(fromUrlSpy).not.toHaveBeenCalled();
@@ -623,10 +1010,30 @@ describe('WhatsAppWebJsAdapter.getChatHistory enrichment (parity with the live p
     return adapter;
   };
 
+  // Chat.fetchMessages only caps the page when `limit > 0` (Chat.js), so a NaN, null or 0 limit
+  // returned every loaded message. The channel read already substitutes the default for the same case.
+  it.each([Number.NaN, null, 0, -5])('fetches the default page for a limit of %p, not every message', async limit => {
+    const chat = { fetchMessages: jest.fn().mockResolvedValue([]) };
+    const client = { getChatById: jest.fn().mockResolvedValue(chat) };
+
+    await readyAdapter(client).getChatHistory('6281200000001@c.us', limit as number, false);
+
+    expect(chat.fetchMessages).toHaveBeenCalledWith({ limit: 50 });
+  });
+
+  it('passes a usable limit through, truncated', async () => {
+    const chat = { fetchMessages: jest.fn().mockResolvedValue([]) };
+    const client = { getChatById: jest.fn().mockResolvedValue(chat) };
+
+    await readyAdapter(client).getChatHistory('6281200000001@c.us', 7.9, false);
+
+    expect(chat.fetchMessages).toHaveBeenCalledWith({ limit: 7 });
+  });
+
   it('populates location coordinates and resolves the quoted message for historical messages', async () => {
     const locMsg = {
       id: { _serialized: 'M1' },
-      from: '621@c.us',
+      from: '6281200000001@c.us',
       to: 'me',
       body: '',
       type: 'location',
@@ -638,7 +1045,7 @@ describe('WhatsAppWebJsAdapter.getChatHistory enrichment (parity with the live p
     };
     const replyMsg = {
       id: { _serialized: 'M2' },
-      from: '621@c.us',
+      from: '6281200000001@c.us',
       to: 'me',
       body: '..',
       type: 'chat',
@@ -651,7 +1058,7 @@ describe('WhatsAppWebJsAdapter.getChatHistory enrichment (parity with the live p
     const chat = { fetchMessages: jest.fn().mockResolvedValue([locMsg, replyMsg]) };
     const client = { getChatById: jest.fn().mockResolvedValue(chat) };
 
-    const out = await readyAdapter(client).getChatHistory('621@c.us', 50, false);
+    const out = await readyAdapter(client).getChatHistory('6281200000001@c.us', 50, false);
 
     expect(out[0].location).toEqual({
       latitude: -6.2,
@@ -670,7 +1077,7 @@ describe('WhatsAppWebJsAdapter.getChatHistory enrichment (parity with the live p
     // was actually called with — can produce the correct chat-level fields.
     const statusMsg = {
       id: { _serialized: 'M3' },
-      from: '621@c.us',
+      from: '6281200000001@c.us',
       to: 'status@broadcast',
       body: 'status update',
       type: 'chat',
@@ -693,7 +1100,7 @@ describe('WhatsAppWebJsAdapter.getChatHistory enrichment (parity with the live p
   it('derives chatId-derived fields for a group chat from the requested chatId', async () => {
     const groupMsg = {
       id: { _serialized: 'M4' },
-      from: '621@c.us',
+      from: '6281200000001@c.us',
       to: '120363000@g.us',
       body: 'hi all',
       type: 'chat',
@@ -712,12 +1119,90 @@ describe('WhatsAppWebJsAdapter.getChatHistory enrichment (parity with the live p
     expect(out[0].isGroup).toBe(true);
   });
 
+  it("resolves the sender name via getContact() when the raw payload carries no notifyName (group participant not in the account's own contacts)", async () => {
+    // A participant identified only by @lid, with no push name on the stored message object — the
+    // shape that made the chat view render a group message with no sender label at all, even though
+    // the live `message` event handler resolves a name for the identical message via getContact().
+    const groupMsg = {
+      id: { _serialized: 'M6' },
+      from: '120363000@g.us',
+      to: 'me',
+      author: '999@lid',
+      body: 'hi all',
+      type: 'chat',
+      timestamp: 500,
+      fromMe: false,
+      hasMedia: false,
+      hasQuotedMsg: false,
+      getContact: jest.fn().mockResolvedValue({ pushname: 'Alice' }),
+    };
+    const chat = { fetchMessages: jest.fn().mockResolvedValue([groupMsg]) };
+    const client = { getChatById: jest.fn().mockResolvedValue(chat) };
+
+    const out = await readyAdapter(client).getChatHistory('120363000@g.us', 50, false);
+
+    expect(groupMsg.getContact).toHaveBeenCalled();
+    expect(out[0].contact).toEqual({ pushName: 'Alice' });
+  });
+
+  it('tolerates a getContact() failure on a historical message instead of failing the whole history fetch', async () => {
+    const groupMsg = {
+      id: { _serialized: 'M7' },
+      from: '120363000@g.us',
+      to: 'me',
+      author: '999@lid',
+      body: 'hi all',
+      type: 'chat',
+      timestamp: 600,
+      fromMe: false,
+      hasMedia: false,
+      hasQuotedMsg: false,
+      getContact: jest.fn().mockRejectedValue(new Error('boom')),
+    };
+    const chat = { fetchMessages: jest.fn().mockResolvedValue([groupMsg]) };
+    const client = { getChatById: jest.fn().mockResolvedValue(chat) };
+
+    const out = await readyAdapter(client).getChatHistory('120363000@g.us', 50, false);
+
+    expect(groupMsg.getContact).toHaveBeenCalled();
+    expect(out[0].contact).toBeUndefined();
+    expect(out[0].body).toBe('hi all');
+  });
+
+  it('looks each history sender up once, not once per message', async () => {
+    const msg = (id: string, author: string, getContact: jest.Mock) => ({
+      id: { _serialized: id },
+      from: '120363000@g.us',
+      to: 'me',
+      author,
+      body: 'hi',
+      type: 'chat',
+      timestamp: 700,
+      fromMe: false,
+      hasMedia: false,
+      hasQuotedMsg: false,
+      getContact,
+    });
+    const alice1 = msg('M8', '111@lid', jest.fn().mockResolvedValue({ pushname: 'Alice' }));
+    const alice2 = msg('M9', '111@lid', jest.fn().mockResolvedValue({ pushname: 'Alice' }));
+    const bob = msg('M10', '222@lid', jest.fn().mockResolvedValue({ pushname: 'Bob' }));
+    const chat = { fetchMessages: jest.fn().mockResolvedValue([alice1, alice2, bob]) };
+    const client = { getChatById: jest.fn().mockResolvedValue(chat) };
+
+    const out = await readyAdapter(client).getChatHistory('120363000@g.us', 50, false);
+
+    expect(alice1.getContact).toHaveBeenCalledTimes(1);
+    expect(alice2.getContact).not.toHaveBeenCalled();
+    expect(bob.getContact).toHaveBeenCalledTimes(1);
+    expect(out.map(m => m.contact)).toEqual([{ pushName: 'Alice' }, { pushName: 'Alice' }, { pushName: 'Bob' }]);
+  });
+
   it('skips the media download when the declared size exceeds a caller-tightened mediaMaxBytes', async () => {
     // 12 MB passes the global 50 MiB default but not the seed's 10 MB store cap — proving the
     // override (not the default) did the gating, and the blob is never downloaded.
     const mediaMsg = {
       id: { _serialized: 'M5' },
-      from: '621@c.us',
+      from: '6281200000001@c.us',
       to: 'status@broadcast',
       body: '',
       type: 'image',
@@ -726,7 +1211,7 @@ describe('WhatsAppWebJsAdapter.getChatHistory enrichment (parity with the live p
       hasMedia: true,
       hasQuotedMsg: false,
       _data: { size: 12 * 1024 * 1024, mimetype: 'image/jpeg' },
-      downloadMedia: jest.fn(),
+      ...onPage(jest.fn()),
     };
     const chat = { fetchMessages: jest.fn().mockResolvedValue([mediaMsg]) };
     const client = { getChatById: jest.fn().mockResolvedValue(chat) };
@@ -747,7 +1232,7 @@ describe('WhatsAppWebJsAdapter.getChatHistory enrichment (parity with the live p
 
     const mediaMsg = (id: string, data: string) => ({
       id: { _serialized: id },
-      from: '621@c.us',
+      from: '6281200000001@c.us',
       to: 'me',
       body: '',
       type: 'image',
@@ -756,7 +1241,7 @@ describe('WhatsAppWebJsAdapter.getChatHistory enrichment (parity with the live p
       hasMedia: true,
       hasQuotedMsg: false,
       _data: { size: data.length, mimetype: 'image/jpeg' },
-      downloadMedia: jest.fn().mockResolvedValue({ data, mimetype: 'image/jpeg' }),
+      ...onPage(jest.fn().mockResolvedValue({ data, mimetype: 'image/jpeg' })),
     });
     const clientFor = (...msgs: unknown[]) => ({
       getChatById: jest.fn().mockResolvedValue({ fetchMessages: jest.fn().mockResolvedValue(msgs) }),
@@ -767,7 +1252,7 @@ describe('WhatsAppWebJsAdapter.getChatHistory enrichment (parity with the live p
       const m1 = mediaMsg('M6', 'QUJD');
       const m2 = mediaMsg('M7', 'QUJDRA');
 
-      const out = await readyAdapter(clientFor(m1, m2)).getChatHistory('621@c.us', 50, true);
+      const out = await readyAdapter(clientFor(m1, m2)).getChatHistory('6281200000001@c.us', 50, true);
 
       expect(m1.downloadMedia).toHaveBeenCalled();
       expect(m2.downloadMedia).toHaveBeenCalled();
@@ -781,7 +1266,7 @@ describe('WhatsAppWebJsAdapter.getChatHistory enrichment (parity with the live p
       const m2 = mediaMsg('M9', 'QUJD');
       const m3 = mediaMsg('M10', 'QUJD');
 
-      const out = await readyAdapter(clientFor(m1, m2, m3)).getChatHistory('621@c.us', 50, true);
+      const out = await readyAdapter(clientFor(m1, m2, m3)).getChatHistory('6281200000001@c.us', 50, true);
 
       // The message that consumes the last of the budget stays inline (check-then-spend); only the
       // messages AFTER the budget is exhausted degrade to the declared-only marker.
@@ -806,6 +1291,29 @@ describe('WhatsAppWebJsAdapter.getChatHistory enrichment (parity with the live p
       expect(m2.downloadMedia).toHaveBeenCalled();
     });
 
+    // The per-item cap is clamped to MEDIA_DOWNLOAD_MAX_BYTES, so an override above it must not
+    // inflate the aggregate budget derived from it either.
+    it('derives the per-item-cap budget from the clamped cap, not a larger override', async () => {
+      process.env[ENV] = '4';
+      const origMax = process.env.MEDIA_DOWNLOAD_MAX_BYTES;
+      process.env.MEDIA_DOWNLOAD_MAX_BYTES = '3'; // budget = ceil(3 * 4 * 1.37) = 17 base64 chars
+      try {
+        const msgs = ['M16', 'M17', 'M18', 'M19', 'M20', 'M21'].map(id => ({
+          ...mediaMsg(id, 'QUJD'),
+          _data: { size: 3, mimetype: 'image/jpeg' },
+        }));
+
+        const out = await readyAdapter(clientFor(...msgs)).getChatHistory('status@broadcast', 50, true, 1024 * 1024);
+
+        expect(out.slice(0, 5).map(m => m.media)).toEqual(Array(5).fill({ mimetype: 'image/jpeg', data: 'QUJD' }));
+        expect(out[5].media).toEqual({ mimetype: 'image/jpeg', omitted: true, sizeBytes: 3 });
+        expect(msgs[5].downloadMedia).not.toHaveBeenCalled();
+      } finally {
+        if (origMax === undefined) delete process.env.MEDIA_DOWNLOAD_MAX_BYTES;
+        else process.env.MEDIA_DOWNLOAD_MAX_BYTES = origMax;
+      }
+    });
+
     it('stops the read loop when the abort signal fires (client disconnect)', async () => {
       const controller = new AbortController();
       const m1 = mediaMsg('M11', 'QUJD');
@@ -816,7 +1324,7 @@ describe('WhatsAppWebJsAdapter.getChatHistory enrichment (parity with the live p
       const m2 = mediaMsg('M12', 'QUJD');
 
       const out = await readyAdapter(clientFor(m1, m2)).getChatHistory(
-        '621@c.us',
+        '6281200000001@c.us',
         50,
         true,
         undefined,
@@ -832,11 +1340,241 @@ describe('WhatsAppWebJsAdapter.getChatHistory enrichment (parity with the live p
       controller.abort();
       const m1 = mediaMsg('M13', 'QUJD');
 
-      const out = await readyAdapter(clientFor(m1)).getChatHistory('621@c.us', 50, true, undefined, controller.signal);
+      const out = await readyAdapter(clientFor(m1)).getChatHistory(
+        '6281200000001@c.us',
+        50,
+        true,
+        undefined,
+        controller.signal,
+      );
 
       expect(out).toEqual([]);
       expect(m1.downloadMedia).not.toHaveBeenCalled();
     });
+  });
+
+  it('skips system notices and unlisted contentless entries before any page lookup', async () => {
+    const gp2 = {
+      id: { _serialized: 'N_GP2' },
+      from: '120363000@g.us',
+      to: 'me',
+      author: '6281200000001@c.us',
+      body: 'Alice added Bob',
+      type: 'gp2',
+      timestamp: 100,
+      fromMe: false,
+      hasMedia: false,
+      hasQuotedMsg: true,
+      getContact: jest.fn(),
+      getQuotedMessage: jest.fn(),
+      ...onPage(jest.fn()),
+    };
+    const e2e = {
+      id: { _serialized: 'N_E2E' },
+      from: '120363000@g.us',
+      to: 'me',
+      body: '',
+      type: 'e2e_notification',
+      timestamp: 101,
+      fromMe: false,
+      hasMedia: false,
+      hasQuotedMsg: false,
+      getContact: jest.fn(),
+      getQuotedMessage: jest.fn(),
+      ...onPage(jest.fn()),
+    };
+    const unlistedEmpty = {
+      id: { _serialized: 'N_UNLISTED' },
+      from: '120363000@g.us',
+      to: 'me',
+      author: '6281200000001@c.us',
+      body: '',
+      type: 'future_group_notice',
+      timestamp: 102,
+      fromMe: false,
+      hasMedia: false,
+      hasQuotedMsg: true,
+      getContact: jest.fn(),
+      getQuotedMessage: jest.fn(),
+      ...onPage(jest.fn()),
+    };
+    const real = {
+      id: { _serialized: 'M_REAL' },
+      from: '120363000@g.us',
+      to: 'me',
+      author: '622@c.us',
+      body: 'real message',
+      type: 'chat',
+      timestamp: 103,
+      fromMe: false,
+      hasMedia: false,
+      hasQuotedMsg: false,
+      getContact: jest.fn().mockResolvedValue({ pushname: 'Bob' }),
+    };
+    // The header of an album: its photos are entries of their own.
+    const album = {
+      ...e2e,
+      id: { _serialized: 'N_ALBUM' },
+      type: 'album',
+      author: '6281200000001@c.us',
+      ...onPage(jest.fn()),
+    };
+    // A listed kind the gateway maps to nothing stays, as an empty `unknown` message.
+    const interactive = { ...real, id: { _serialized: 'M_INTERACTIVE' }, body: '', type: 'interactive' };
+    const chat = { fetchMessages: jest.fn().mockResolvedValue([gp2, e2e, unlistedEmpty, album, interactive, real]) };
+    const adapter = readyAdapter({ getChatById: jest.fn().mockResolvedValue(chat) });
+    const debugSpy = jest.spyOn((adapter as unknown as { logger: { debug: jest.Mock } }).logger, 'debug');
+
+    const out = await adapter.getChatHistory('120363000@g.us', 50, true);
+
+    expect(out.map(m => ({ id: m.id, type: m.type, body: m.body }))).toEqual([
+      { id: 'M_INTERACTIVE', type: 'unknown', body: '' },
+      { id: 'M_REAL', type: 'text', body: 'real message' },
+    ]);
+    expect(debugSpy).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ action: 'wwebjs_drop_notice', type: 'album' }),
+    );
+    expect(debugSpy).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ action: 'wwebjs_keep_unmapped', msgId: 'M_INTERACTIVE', type: 'interactive' }),
+    );
+    for (const skipped of [gp2, e2e, unlistedEmpty, album]) {
+      expect(skipped.getContact).not.toHaveBeenCalled();
+      expect(skipped.getQuotedMessage).not.toHaveBeenCalled();
+      expect(skipped.downloadMedia).not.toHaveBeenCalled();
+    }
+    expect(debugSpy).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ action: 'wwebjs_drop_notice', type: 'gp2' }),
+    );
+    expect(debugSpy).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ action: 'wwebjs_drop_notice', type: 'e2e_notification' }),
+    );
+    expect(debugSpy).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ action: 'wwebjs_drop_contentless', type: 'future_group_notice' }),
+    );
+  });
+
+  it('keeps listed empty-body types and unlisted entries that carry a body or media in history', async () => {
+    const entry = (id: string, type: string, body: string, hasMedia: boolean) => ({
+      id: { _serialized: id },
+      from: '6281200000001@c.us',
+      to: 'me',
+      body,
+      type,
+      timestamp: 200,
+      fromMe: false,
+      hasMedia,
+      hasQuotedMsg: false,
+    });
+    const chat = {
+      fetchMessages: jest
+        .fn()
+        .mockResolvedValue([
+          entry('L_INTERACTIVE', 'interactive', '', false),
+          entry('L_UNKNOWN', 'unknown', '', false),
+          entry('U_TEXT', 'future_text_kind', 'caption', false),
+          entry('U_MEDIA', 'future_media_kind', '', true),
+        ]),
+    };
+
+    const out = await readyAdapter({ getChatById: jest.fn().mockResolvedValue(chat) }).getChatHistory(
+      '6281200000001@c.us',
+      50,
+      false,
+    );
+
+    expect(out.map(m => ({ id: m.id, type: m.type, body: m.body }))).toEqual([
+      { id: 'L_INTERACTIVE', type: 'unknown', body: '' },
+      { id: 'L_UNKNOWN', type: 'unknown', body: '' },
+      { id: 'U_TEXT', type: 'unknown', body: 'caption' },
+      { id: 'U_MEDIA', type: 'unknown', body: '' },
+    ]);
+  });
+
+  it('remembers the id WhatsApp Web holds a chat under for the history page read from it', async () => {
+    const pageOf = (chat: unknown) =>
+      readyAdapter({ getChatById: jest.fn().mockResolvedValue(chat) }).getChatHistory('628999111@c.us', 50, false);
+    const fetchMessages = jest.fn().mockResolvedValue([]);
+
+    // Asked for by phone number, held under the lid; the id is read under either property name.
+    expect(chatOfPage(await pageOf({ id: { _serialized: '148000111@lid' }, fetchMessages }))).toBe('148000111@lid');
+    expect(chatOfPage(await pageOf({ id: { $1: '148000111@lid' }, fetchMessages }))).toBe('148000111@lid');
+    // A chat with no readable id, and a chat this account cannot see, leave nothing behind.
+    expect(chatOfPage(await pageOf({ fetchMessages }))).toBeUndefined();
+    expect(chatOfPage(await pageOf(undefined))).toBeUndefined();
+  });
+
+  it('keeps revoked tombstones in history and reports protocolMessageKey when present, or the tombstone id when absent', async () => {
+    const directTombstone = {
+      id: { _serialized: 'false_621@c.us_REVOKE1' },
+      protocolMessageKey: { _serialized: 'false_621@c.us_ORIG1' },
+      from: '6281200000001@c.us',
+      to: 'me',
+      body: '',
+      type: 'revoked',
+      timestamp: 300,
+      fromMe: false,
+      hasMedia: false,
+      hasQuotedMsg: false,
+    };
+    const groupTombstone = {
+      id: { _serialized: 'false_120363000@g.us_REVOKE2_621@c.us' },
+      protocolMessageKey: { _serialized: 'false_120363000@g.us_ORIG2_621@c.us' },
+      from: '120363000@g.us',
+      to: 'me',
+      author: '6281200000001@c.us',
+      body: '',
+      type: 'revoked',
+      timestamp: 301,
+      fromMe: false,
+      hasMedia: false,
+      hasQuotedMsg: false,
+    };
+    const renamedKeyTombstone = {
+      id: { _serialized: 'false_621@c.us_REVOKE3' },
+      protocolMessageKey: { $1: 'false_621@c.us_ORIG3' },
+      from: '6281200000001@c.us',
+      to: 'me',
+      body: '',
+      type: 'revoked',
+      timestamp: 302,
+      fromMe: false,
+      hasMedia: false,
+      hasQuotedMsg: false,
+    };
+    const withoutKeyTombstone = {
+      id: { _serialized: 'false_621@c.us_TOMB4' },
+      from: '6281200000001@c.us',
+      to: 'me',
+      body: '',
+      type: 'revoked',
+      timestamp: 303,
+      fromMe: false,
+      hasMedia: false,
+      hasQuotedMsg: false,
+    };
+    const chat = {
+      fetchMessages: jest
+        .fn()
+        .mockResolvedValue([directTombstone, groupTombstone, renamedKeyTombstone, withoutKeyTombstone]),
+    };
+
+    const out = await readyAdapter({ getChatById: jest.fn().mockResolvedValue(chat) }).getChatHistory(
+      '120363000@g.us',
+      50,
+      false,
+    );
+
+    expect(out.map(m => ({ id: m.id, type: m.type, body: m.body }))).toEqual([
+      { id: 'false_621@c.us_ORIG1', type: 'revoked', body: '' },
+      { id: 'false_120363000@g.us_ORIG2_621@c.us', type: 'revoked', body: '' },
+      { id: 'false_621@c.us_ORIG3', type: 'revoked', body: '' },
+      { id: 'false_621@c.us_TOMB4', type: 'revoked', body: '' },
+    ]);
   });
 });
 
@@ -884,9 +1622,9 @@ describe('WhatsAppWebJsAdapter.sendPollMessage', () => {
 
   it('rejects with EngineNotReadyError when the session is not connected', async () => {
     const adapter = new WhatsAppWebJsAdapter({ sessionId: 's', sessionDataPath: './data/sessions', puppeteer: {} });
-    await expect(adapter.sendPollMessage('x@c.us', { name: 'Q', options: ['A', 'B'] })).rejects.toBeInstanceOf(
-      EngineNotReadyError,
-    );
+    await expect(
+      adapter.sendPollMessage('6281200000011@c.us', { name: 'Q', options: ['A', 'B'] }),
+    ).rejects.toBeInstanceOf(EngineNotReadyError);
   });
 });
 
@@ -902,20 +1640,26 @@ describe('WhatsAppWebJsAdapter.forwardMessage (returns the real sent id, not a s
     const forward = jest.fn().mockResolvedValue(undefined);
     const sourceChat = { fetchMessages: jest.fn().mockResolvedValue([{ id: { _serialized: 'SRC1' }, forward }]) };
     const destChat = {
-      fetchMessages: jest.fn().mockResolvedValue([
-        { id: { _serialized: 'OLD' }, timestamp: 100 },
-        { id: { _serialized: 'REAL_FWD' }, timestamp: 200 }, // most recent fromMe = the forwarded copy
-      ]),
+      fetchMessages: jest
+        .fn()
+        .mockResolvedValueOnce([{ id: { _serialized: 'OLD' }, timestamp: 100 }]) // read before the forward
+        .mockResolvedValueOnce([
+          { id: { _serialized: 'OLD' }, timestamp: 100 },
+          { id: { _serialized: 'REAL_FWD' }, timestamp: 200 }, // the one new fromMe = the forwarded copy
+        ]),
     };
     const client = {
-      getChatById: jest.fn((id: string) => Promise.resolve(id === 'dest@c.us' ? destChat : sourceChat)),
+      getChatById: jest.fn((id: string) => Promise.resolve(id === '6281200000002@c.us' ? destChat : sourceChat)),
     };
 
-    const result = await readyAdapter(client).forwardMessage('src@c.us', 'dest@c.us', 'SRC1');
+    const result = await readyAdapter(client).forwardMessage('6281200000013@c.us', '6281200000002@c.us', 'SRC1');
 
-    expect(forward).toHaveBeenCalledWith('dest@c.us');
+    expect(forward).toHaveBeenCalledWith('6281200000002@c.us');
     expect(result.id).toBe('REAL_FWD');
     expect(result.id).not.toMatch(/^fwd_/);
+    // No limit on either read: with one, whatsapp-web.js pages earlier history in until it has that
+    // many own messages, which in a chat this account rarely writes to walks the whole history.
+    expect(destChat.fetchMessages.mock.calls).toEqual([[{ fromMe: true }], [{ fromMe: true }]]);
   });
 
   it('returns an explicit-unknown id (empty, not a real/synthetic id) when the sent copy cannot be identified', async () => {
@@ -925,10 +1669,10 @@ describe('WhatsAppWebJsAdapter.forwardMessage (returns the real sent id, not a s
     const sourceChat = { fetchMessages: jest.fn().mockResolvedValue([{ id: { _serialized: 'SRC1' }, forward }]) };
     const destChat = { fetchMessages: jest.fn().mockResolvedValue([]) };
     const client = {
-      getChatById: jest.fn((id: string) => Promise.resolve(id === 'dest@c.us' ? destChat : sourceChat)),
+      getChatById: jest.fn((id: string) => Promise.resolve(id === '6281200000002@c.us' ? destChat : sourceChat)),
     };
 
-    const result = await readyAdapter(client).forwardMessage('src@c.us', 'dest@c.us', 'SRC1');
+    const result = await readyAdapter(client).forwardMessage('6281200000013@c.us', '6281200000002@c.us', 'SRC1');
 
     expect(result.id).toBe('');
     expect(result.id).not.toMatch(/^fwd_/);
@@ -939,13 +1683,66 @@ describe('WhatsAppWebJsAdapter.forwardMessage (returns the real sent id, not a s
     const sourceChat = { fetchMessages: jest.fn().mockResolvedValue([{ id: { _serialized: 'SRC1' }, forward }]) };
     const client = {
       getChatById: jest.fn((id: string) =>
-        id === 'dest@c.us' ? Promise.reject(new Error('puppeteer detached')) : Promise.resolve(sourceChat),
+        id === '6281200000002@c.us' ? Promise.reject(new Error('puppeteer detached')) : Promise.resolve(sourceChat),
       ),
     };
 
-    const result = await readyAdapter(client).forwardMessage('src@c.us', 'dest@c.us', 'SRC1');
+    const result = await readyAdapter(client).forwardMessage('6281200000013@c.us', '6281200000002@c.us', 'SRC1');
 
-    expect(forward).toHaveBeenCalledWith('dest@c.us');
+    expect(forward).toHaveBeenCalledWith('6281200000002@c.us');
+    expect(result.id).toBe('');
+  });
+
+  // Destination reads: the first call is the snapshot taken before the forward, the second the read
+  // after it. Timestamps are whole seconds, so a send just before the forward can share one.
+  const forwardWith = async (beforeRows: unknown[], afterRows: unknown[]): Promise<string> => {
+    const forward = jest.fn().mockResolvedValue(undefined);
+    const sourceChat = { fetchMessages: jest.fn().mockResolvedValue([{ id: { _serialized: 'SRC1' }, forward }]) };
+    const destChat = { fetchMessages: jest.fn().mockResolvedValueOnce(beforeRows).mockResolvedValueOnce(afterRows) };
+    const client = {
+      getChatById: jest.fn((id: string) => Promise.resolve(id === '6281200000002@c.us' ? destChat : sourceChat)),
+    };
+    const result = await readyAdapter(client).forwardMessage('6281200000013@c.us', '6281200000002@c.us', 'SRC1');
+    expect(forward).toHaveBeenCalledWith('6281200000002@c.us');
+    return result.id;
+  };
+  const row = (id: string, isForwarded = false) => ({ id: { _serialized: id }, timestamp: 1000, isForwarded });
+
+  it('returns the new copy, not an earlier send that landed in the same second', async () => {
+    // Order matters: the earlier send comes first, where a strict latest-timestamp pick keeps the
+    // first of a tie.
+    expect(await forwardWith([row('TEXT')], [row('TEXT'), row('FWD')])).toBe('FWD');
+  });
+
+  it('returns the unknown id when nothing new appears in the destination chat', async () => {
+    expect(await forwardWith([row('TEXT')], [row('TEXT')])).toBe('');
+  });
+
+  it('returns the unknown id when several new messages appear and none, or more than one, is marked forwarded', async () => {
+    expect(await forwardWith([row('TEXT')], [row('TEXT'), row('A'), row('B')])).toBe('');
+    expect(await forwardWith([], [row('A', true), row('B', true)])).toBe('');
+  });
+
+  it('picks the one marked forwarded when a concurrent send also appeared', async () => {
+    expect(await forwardWith([row('TEXT')], [row('TEXT'), row('OTHER'), row('FWD', true)])).toBe('FWD');
+  });
+
+  it('still forwards, with the unknown id, when the destination cannot be read beforehand', async () => {
+    const forward = jest.fn().mockResolvedValue(undefined);
+    const sourceChat = { fetchMessages: jest.fn().mockResolvedValue([{ id: { _serialized: 'SRC1' }, forward }]) };
+    const destChat = {
+      fetchMessages: jest
+        .fn()
+        .mockRejectedValueOnce(new Error('Evaluation failed'))
+        .mockResolvedValueOnce([row('FWD', true)]),
+    };
+    const client = {
+      getChatById: jest.fn((id: string) => Promise.resolve(id === '6281200000002@c.us' ? destChat : sourceChat)),
+    };
+
+    const result = await readyAdapter(client).forwardMessage('6281200000013@c.us', '6281200000002@c.us', 'SRC1');
+
+    expect(forward).toHaveBeenCalledWith('6281200000002@c.us');
     expect(result.id).toBe('');
   });
 });
@@ -970,7 +1767,17 @@ describe('WhatsAppWebJsAdapter channels (#625 — wwebjs Client has no getChanne
 
     expect(getChannels).toHaveBeenCalled();
     expect(fetchMessages).toHaveBeenCalledWith({ limit: 10 });
-    expect(result).toEqual([{ id: 'M1', body: 'hello', timestamp: 1700000000, hasMedia: false, mediaUrl: undefined }]);
+    expect(result).toEqual([{ id: 'M1', body: 'hello', timestamp: 1700000000, hasMedia: false }]);
+  });
+
+  it('getChannelMessages finds a channel whose id carries only the renamed `$1` field, as getChannelById does', async () => {
+    const fetchMessages = jest.fn().mockResolvedValue([]);
+    const getChannels = jest.fn().mockResolvedValue([{ id: { $1: CHANNEL }, name: 'News', fetchMessages }]);
+    const adapter = readyAdapter({ getChannels });
+
+    await expect(adapter.getChannelById(CHANNEL)).resolves.toMatchObject({ id: CHANNEL });
+    await expect(adapter.getChannelMessages(CHANNEL, 10)).resolves.toEqual([]);
+    expect(fetchMessages).toHaveBeenCalledWith({ limit: 10 });
   });
 
   it('getChannelMessages surfaces a not-found channel as ChannelNotFoundError (→ 404), not a silent []', async () => {
@@ -989,14 +1796,39 @@ describe('WhatsAppWebJsAdapter channels (#625 — wwebjs Client has no getChanne
     await expect(readyAdapter({ getChannels }).getChannelMessages(CHANNEL)).resolves.toEqual([]);
   });
 
+  it('getChannelMessages skips revoked entries and entries with neither body nor media while keeping text and media posts', async () => {
+    const fetchMessages = jest.fn().mockResolvedValue([
+      { id: { _serialized: 'REV1' }, type: 'revoked', body: '', timestamp: 1700000001, hasMedia: false },
+      { id: { _serialized: 'REV2' }, type: 'revoked', body: 'stale', timestamp: 1700000002, hasMedia: true },
+      { id: { _serialized: 'EMPTY1' }, type: 'chat', body: '', timestamp: 1700000003, hasMedia: false },
+      { id: { _serialized: 'EMPTY2' }, type: 'unknown_notice', body: '', timestamp: 1700000004, hasMedia: false },
+      { id: { _serialized: 'MEDIA_ONLY' }, type: 'image', body: '', timestamp: 1700000005, hasMedia: true },
+      { id: { _serialized: 'TEXT_ONLY' }, type: 'chat', body: 'news', timestamp: 1700000006, hasMedia: false },
+    ]);
+    const getChannels = jest.fn().mockResolvedValue([{ id: { _serialized: CHANNEL }, name: 'News', fetchMessages }]);
+
+    const result = await readyAdapter({ getChannels }).getChannelMessages(CHANNEL, 10);
+
+    expect(result).toEqual([
+      { id: 'MEDIA_ONLY', body: '', timestamp: 1700000005, hasMedia: true },
+      { id: 'TEXT_ONLY', body: 'news', timestamp: 1700000006, hasMedia: false },
+    ]);
+  });
+
   it('getChannelById resolves from the subscribed-channel list (no getChannelById call)', async () => {
-    const getChannels = jest
-      .fn()
-      .mockResolvedValue([
-        { id: { _serialized: CHANNEL }, name: 'News', description: 'desc', subscriberCount: 5, verified: true },
-      ]);
+    // The shape Client.getChannels() returns: Channel._patch copies these fields and keeps the newsletter metadata
+    // only under channelMetadata, which the mapping does not read, so no invite code, count or badge is filled.
+    const getChannels = jest.fn().mockResolvedValue([
+      {
+        id: { _serialized: CHANNEL },
+        name: 'News',
+        description: 'desc',
+        isChannel: true,
+        channelMetadata: { description: 'desc', createdAtTs: 1717200000 },
+      },
+    ]);
     const ch = await readyAdapter({ getChannels }).getChannelById(CHANNEL);
-    expect(ch).toMatchObject({ id: CHANNEL, name: 'News', description: 'desc', subscriberCount: 5, verified: true });
+    expect(ch).toEqual({ id: CHANNEL, name: 'News', description: 'desc' });
   });
 
   it('getChannelById returns null for a channel not in the subscribed list (service maps null → 404)', async () => {
@@ -1081,32 +1913,51 @@ describe('WhatsAppWebJsAdapter channel-JID guard (#554 — wwebjs Channel lacks 
       getChatById: jest.fn().mockResolvedValue({ isGroup: true, ...over }),
     });
 
-    it('uses GroupChat.setPicture, not the own-account Client.setProfilePicture', async () => {
-      const setPicture = jest.fn().mockResolvedValue(true);
+    // The picture is sent in the page, addressed to the group (the own account's picture is setProfilePicture). What the
+    // page answers is covered in wwebjs-group-write-status.spec.ts.
+    it('sends the picture to the group in the page, and touches neither library setter', async () => {
+      const setPicture = jest.fn();
       const setProfilePicture = jest.fn();
-      await readyAdapter({ ...groupChat({ setPicture }), setProfilePicture }).setGroupPicture('g@g.us', {
-        mimetype: 'image/png',
-        data: 'QUJD',
-      });
-      expect(setPicture).toHaveBeenCalled();
+      const evaluate = jest.fn().mockResolvedValue({ status: 200 });
+      await readyAdapter({
+        ...groupChat({ setPicture }),
+        setProfilePicture,
+        pupPage: { evaluate },
+      }).setGroupPicture('120363000000000077@g.us', { mimetype: 'image/png', data: 'QUJD' });
+      expect(evaluate).toHaveBeenCalledWith(
+        expect.any(Function),
+        expect.objectContaining({ kind: 'picture', chatId: '120363000000000077@g.us' }),
+      );
+      expect(setPicture).not.toHaveBeenCalled();
       expect(setProfilePicture).not.toHaveBeenCalled();
     });
 
-    it('treats a false setPicture as a refusal (admin rights required)', async () => {
-      const setPicture = jest.fn().mockResolvedValue(false);
+    it('treats a refusal status as a refusal (admin rights required)', async () => {
+      const evaluate = jest.fn().mockResolvedValue({ status: 403 });
       await expect(
-        readyAdapter(groupChat({ setPicture })).setGroupPicture('g@g.us', { mimetype: 'image/png', data: 'QUJD' }),
+        readyAdapter({ ...groupChat(), pupPage: { evaluate } }).setGroupPicture('120363000000000077@g.us', {
+          mimetype: 'image/png',
+          data: 'QUJD',
+        }),
       ).rejects.toBeInstanceOf(EngineRefusedError);
     });
 
-    it('deletes via GroupChat.deletePicture and maps false to a refusal', async () => {
-      const deletePicture = jest.fn().mockResolvedValue(true);
-      await readyAdapter(groupChat({ deletePicture })).deleteGroupPicture('g@g.us');
-      expect(deletePicture).toHaveBeenCalled();
+    // The request goes out in the page and WhatsApp's status decides: wwebjs-group-picture-delete.spec.ts.
+    it('deletes with a request of its own and maps a refusal status to a refusal', async () => {
+      const deletePicture = jest.fn();
+      const accepted = jest.fn().mockResolvedValue(200);
+      await readyAdapter({ ...groupChat({ deletePicture }), pupPage: { evaluate: accepted } }).deleteGroupPicture(
+        '120363000000000077@g.us',
+      );
+      expect(accepted).toHaveBeenCalledWith(expect.any(Function), '120363000000000077@g.us');
+      // GroupChat.deletePicture answers nothing for a picture the page never loaded, so it is not asked.
+      expect(deletePicture).not.toHaveBeenCalled();
 
-      const refused = jest.fn().mockResolvedValue(false);
+      const refused = jest.fn().mockResolvedValue(403);
       await expect(
-        readyAdapter(groupChat({ deletePicture: refused })).deleteGroupPicture('g@g.us'),
+        readyAdapter({ ...groupChat({}), pupPage: { evaluate: refused } }).deleteGroupPicture(
+          '120363000000000077@g.us',
+        ),
       ).rejects.toBeInstanceOf(EngineRefusedError);
     });
   });
@@ -1132,48 +1983,95 @@ describe('WhatsAppWebJsAdapter channel-JID guard (#554 — wwebjs Channel lacks 
   });
 
   describe('group invite code', () => {
+    // The page has no job to read the invite code with, so the library's own call answers.
     const groupChat = (over: Record<string, unknown> = {}) => ({
       getChatById: jest.fn().mockResolvedValue({ isGroup: true, ...over }),
+      pupPage: { evaluate: jest.fn().mockResolvedValue('missing') },
     });
 
     it('returns the code when WA Web supplies one', async () => {
       const getInviteCode = jest.fn().mockResolvedValue('ABC123');
-      await expect(readyAdapter(groupChat({ getInviteCode })).getGroupInviteCode('g@g.us')).resolves.toBe('ABC123');
+      await expect(
+        readyAdapter(groupChat({ getInviteCode })).getGroupInviteCode('120363000000000077@g.us'),
+      ).resolves.toBe('ABC123');
     });
 
     // WA Web yields no code when the account is not an admin of the group. String(undefined)
     // turned that into the literal 'undefined', which the controller rendered as the link
     // "https://chat.whatsapp.com/undefined" and returned with a 200.
-    it.each([
-      ['getGroupInviteCode', 'getInviteCode', (a: WhatsAppWebJsAdapter) => a.getGroupInviteCode('g@g.us')],
-      ['revokeGroupInviteCode', 'revokeInvite', (a: WhatsAppWebJsAdapter) => a.revokeGroupInviteCode('g@g.us')],
-    ])('%s treats a missing code as a refusal, not the string "undefined"', async (_name, method, call) => {
-      const stub = jest.fn().mockResolvedValue(undefined);
-      await expect(call(readyAdapter(groupChat({ [method]: stub })))).rejects.toBeInstanceOf(EngineRefusedError);
+    it('getGroupInviteCode treats a missing code as a refusal, not the string "undefined"', async () => {
+      const getInviteCode = jest.fn().mockResolvedValue(undefined);
+      await expect(
+        readyAdapter(groupChat({ getInviteCode })).getGroupInviteCode('120363000000000077@g.us'),
+      ).rejects.toBeInstanceOf(EngineRefusedError);
+    });
+
+    describe('revokeGroupInviteCode', () => {
+      const globals = globalThis as unknown as { window?: unknown };
+      afterEach(() => delete globals.window);
+
+      // Runs the in-page function in Node against a stubbed WA Web module registry, the way the page would.
+      const revokeWith = (resetGroupInviteCode: jest.Mock): Promise<string> => {
+        globals.window = {
+          require: (m: string) =>
+            m === 'WAWebWidFactory' ? { createWid: (id: string) => ({ id }) } : { resetGroupInviteCode },
+        };
+        const evaluate = jest.fn(<T, A>(fn: (arg: A) => Promise<T>, arg: A) => fn(arg));
+        // What upstream's GroupChat.revokeInvite hands back for a refusal: the page error, its name lost.
+        const revokeInvite = jest.fn().mockRejectedValue(new Error('Evaluation failed: ServerStatusCodeError'));
+        return readyAdapter({ ...groupChat({ revokeInvite }), pupPage: { evaluate } }).revokeGroupInviteCode(
+          '120363000000000077@g.us',
+        );
+      };
+
+      it('returns the new code', async () => {
+        await expect(revokeWith(jest.fn().mockResolvedValue({ code: 'NEW123' }))).resolves.toBe('NEW123');
+      });
+
+      // A non-admin revoke is refused by WA Web with ServerStatusCodeError, which used to reach the
+      // caller as a raw 500 while the route declares 403.
+      it('answers a non-admin refusal with EngineRefusedError (403)', async () => {
+        const refusal = Object.assign(new Error('403'), { name: 'ServerStatusCodeError' });
+        await expect(revokeWith(jest.fn().mockRejectedValue(refusal))).rejects.toBeInstanceOf(EngineRefusedError);
+      });
+
+      it('treats a missing code as a refusal, not the string "undefined"', async () => {
+        await expect(revokeWith(jest.fn().mockResolvedValue(undefined))).rejects.toBeInstanceOf(EngineRefusedError);
+      });
+
+      it('keeps any other page failure unchanged', async () => {
+        const failure = new TypeError('resetGroupInviteCode is not a function');
+        await expect(revokeWith(jest.fn().mockRejectedValue(failure))).rejects.toBe(failure);
+      });
     });
   });
 
   describe('setGroupMemberAddMode', () => {
-    const groupChat = (over: Record<string, unknown> = {}) => ({
-      getChatById: jest.fn().mockResolvedValue({ isGroup: true, ...over }),
+    // The write is sent in the page, as the property WhatsApp names it: 0 for admins only, 1 for every member. What the
+    // page answers is covered in wwebjs-group-write-status.spec.ts.
+    const onPage = (evaluate: jest.Mock) => ({
+      getChatById: jest.fn().mockResolvedValue({ isGroup: true }),
+      pupPage: { evaluate },
     });
 
-    it("maps 'admins' to adminsOnly=true — the wwjs setter is inverted relative to our vocabulary", async () => {
-      const setAddMembersAdminsOnly = jest.fn().mockResolvedValue(true);
-      await readyAdapter(groupChat({ setAddMembersAdminsOnly })).setGroupMemberAddMode('g@g.us', 'admins');
-      expect(setAddMembersAdminsOnly).toHaveBeenCalledWith(true);
+    it.each([
+      ['admins', 0],
+      ['all', 1],
+    ] as const)("maps '%s' to the member_add_mode value %i", async (mode, value) => {
+      const evaluate = jest.fn().mockResolvedValue({ status: 200 });
+      await readyAdapter(onPage(evaluate)).setGroupMemberAddMode('120363000000000077@g.us', mode);
+      expect(evaluate).toHaveBeenCalledWith(expect.any(Function), {
+        kind: 'property',
+        chatId: '120363000000000077@g.us',
+        property: 'member_add_mode',
+        value,
+      });
     });
 
-    it("maps 'all' to adminsOnly=false", async () => {
-      const setAddMembersAdminsOnly = jest.fn().mockResolvedValue(true);
-      await readyAdapter(groupChat({ setAddMembersAdminsOnly })).setGroupMemberAddMode('g@g.us', 'all');
-      expect(setAddMembersAdminsOnly).toHaveBeenCalledWith(false);
-    });
-
-    it('treats a false result as a refusal (admin rights required), not a silent no-op', async () => {
-      const setAddMembersAdminsOnly = jest.fn().mockResolvedValue(false);
+    it('treats a refusal status as a refusal (admin rights required), not a silent no-op', async () => {
+      const evaluate = jest.fn().mockResolvedValue({ status: 403 });
       await expect(
-        readyAdapter(groupChat({ setAddMembersAdminsOnly })).setGroupMemberAddMode('g@g.us', 'admins'),
+        readyAdapter(onPage(evaluate)).setGroupMemberAddMode('120363000000000077@g.us', 'admins'),
       ).rejects.toBeInstanceOf(EngineRefusedError);
     });
   });
@@ -1208,7 +2106,7 @@ describe('WhatsAppWebJsAdapter channel-JID guard (#554 — wwebjs Channel lacks 
 
     it("reports a successful UNARCHIVE as true, ignoring the library's new-state return value", async () => {
       // Client.unarchiveChat resolves the chat's new archive state — hard-coded FALSE
-      // (Client.js:2023-2031) — not a success flag. Passing it through reported every successful
+      // (in Client.unarchiveChat) — not a success flag. Passing it through reported every successful
       // unarchive as success:false, which this API documents as "the engine declined to act".
       const archiveChat = jest.fn().mockResolvedValue(true);
       const unarchiveChat = jest.fn().mockResolvedValue(false);
@@ -1296,11 +2194,13 @@ describe('WhatsAppWebJsAdapter chat labels (add/remove via read-modify-write, Bu
   };
 
   // whatsapp-web.js has no add-/remove-one primitive: addOrRemoveLabels(ids, chats) REPLACES the chat's
-  // label set with `ids`. A client mock that reports the chat already carries label 'A'.
+  // label set with `ids`. A client mock that reports the chat already carries label 'A'; the account
+  // itself defines labels 'A' and 'B'.
   const clientWith = (existing: string[], addOrRemoveLabels: jest.Mock) => ({
     getChatById: jest.fn().mockResolvedValue({
       getLabels: jest.fn().mockResolvedValue(existing.map(id => ({ id, name: id, hexColor: '#fff' }))),
     }),
+    getLabels: jest.fn().mockResolvedValue(['A', 'B'].map(id => ({ id, name: id, hexColor: '#fff' }))),
     addOrRemoveLabels,
   });
 
@@ -1308,6 +2208,24 @@ describe('WhatsAppWebJsAdapter chat labels (add/remove via read-modify-write, Bu
     const addOrRemoveLabels = jest.fn().mockResolvedValue(undefined);
     await readyAdapter(clientWith(['A'], addOrRemoveLabels)).addLabelToChat(USER, 'B');
     expect(addOrRemoveLabels).toHaveBeenCalledWith(['A', 'B'], [USER]);
+  });
+
+  // The page filters out an id it does not know and resolves, so the write leaves the chat unchanged.
+  // Reporting that as success told the caller a typo'd or deleted label had been applied.
+  it('answers 404 when adding a label the account does not have', async () => {
+    const addOrRemoveLabels = jest.fn().mockResolvedValue(undefined);
+    await expect(readyAdapter(clientWith(['A'], addOrRemoveLabels)).addLabelToChat(USER, '999')).rejects.toBeInstanceOf(
+      LabelNotFoundError,
+    );
+  });
+
+  // Removing a label the account does not have is already an idempotent no-op, not a lookup.
+  it('still removes an unknown label without a 404', async () => {
+    const addOrRemoveLabels = jest.fn().mockResolvedValue(undefined);
+    const client = clientWith(['A'], addOrRemoveLabels);
+    await readyAdapter(client).removeLabelFromChat(USER, '999');
+    expect(addOrRemoveLabels).toHaveBeenCalledWith(['A'], [USER]);
+    expect(client.getLabels).not.toHaveBeenCalled();
   });
 
   it('is idempotent when adding a label the chat already has', async () => {
@@ -1422,7 +2340,7 @@ describe('WhatsAppWebJsAdapter credential-teardown observation', () => {
     const onCredentialTeardownStarted = jest.fn();
     (adapter as unknown as { client: unknown }).client = client;
     (adapter as unknown as { callbacks: unknown }).callbacks = { onCredentialTeardownStarted };
-    (adapter as unknown as { setupEventHandlers: () => void }).setupEventHandlers();
+    (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.setupEventHandlers();
     return { client, onCredentialTeardownStarted };
   };
 
@@ -1622,7 +2540,7 @@ describe('WhatsAppWebJsAdapter credential-teardown observation', () => {
       onDisconnected,
       onStateChanged,
     };
-    (adapter as unknown as { setupEventHandlers: () => void }).setupEventHandlers();
+    (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.setupEventHandlers();
     (adapter as unknown as { tearingDown: boolean }).tearingDown = true;
 
     client.emit('disconnected', 'LOGOUT');
@@ -1662,9 +2580,13 @@ describe('WhatsAppWebJsAdapter ready reconciliation (#251/#273)', () => {
 
     (adapter as unknown as { client: unknown }).client = client;
     (adapter as unknown as { callbacks: unknown }).callbacks = { onReady, onStateChanged };
-    (adapter as unknown as { setupEventHandlers: () => void }).setupEventHandlers();
+    (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.setupEventHandlers();
 
     return { client, onReady, onStateChanged };
+  };
+  // The readiness deadline clears credentials only for a pairing this engine showed a QR for.
+  const markFreshPairing = (adapter: WhatsAppWebJsAdapter): void => {
+    (adapter as unknown as { lifecycle: { qrShown: boolean } }).lifecycle.qrShown = true;
   };
   const deferredVoid = (): { promise: Promise<void>; resolve: () => void } => {
     let resolve = (): void => undefined;
@@ -1729,6 +2651,80 @@ describe('WhatsAppWebJsAdapter ready reconciliation (#251/#273)', () => {
     expect(onReady).toHaveBeenCalledTimes(1);
   });
 
+  // WhatsApp Web navigates while the session authenticates (a reload at startup, or OpenWA's own reload of a page whose
+  // event bridge never attached). The navigation stamps the reload window, and the library's `ready` closes it. A
+  // `ready` that is missed leaves the promotion to this reconciliation, and the session would then read ready while
+  // every call answered the reload 409 for up to a minute, though the probe had just found the helpers in the page.
+  describe('a navigation before the session is ready', () => {
+    const IDENT = 'https://web.whatsapp.com/';
+    const withNavigatingPage = (adapter: WhatsAppWebJsAdapter, overrides: Partial<FakeClient> = {}) => {
+      const pupPage = Object.assign(new EventEmitter(), { evaluate: jest.fn().mockResolvedValue(true) });
+      const attached = attachFakeClient(adapter, { pupPage, pupBrowser: new EventEmitter() } as Partial<FakeClient>);
+      Object.assign(attached.client, overrides);
+      (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.attachPuppeteerLifecycleListeners();
+      return { ...attached, pupPage };
+    };
+    const navigate = (pupPage: EventEmitter): void => void pupPage.emit('framenavigated', { url: () => IDENT });
+
+    it('is not a reload window once the reconciliation finds the helpers in the page and promotes the session', async () => {
+      jest.useFakeTimers();
+      const adapter = newAdapter();
+      const { client, pupPage } = withNavigatingPage(adapter);
+
+      client.emit('authenticated');
+      navigate(pupPage);
+      await jest.advanceTimersByTimeAsync(2100);
+
+      expect(adapter.getStatus()).toBe(EngineStatus.READY);
+      expect((adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.isInNavigationReinjectWindow()).toBe(
+        false,
+      );
+      // The guard every call of the engine begins with.
+      expect(() => (adapter as unknown as { ensureReady(): void }).ensureReady()).not.toThrow();
+    });
+
+    it('stays a reload window when another navigation lands while the probe is out', async () => {
+      jest.useFakeTimers();
+      const adapter = newAdapter();
+      let answer!: (found: boolean) => void;
+      const { client, pupPage } = withNavigatingPage(adapter);
+      pupPage.evaluate.mockReturnValueOnce(
+        new Promise<boolean>(resolve => {
+          answer = resolve;
+        }),
+      );
+
+      client.emit('authenticated');
+      navigate(pupPage);
+      await jest.advanceTimersByTimeAsync(2100);
+      // The probe read the helpers from the document it asked, which a newer navigation has since replaced.
+      navigate(pupPage);
+      answer(true);
+      await jest.advanceTimersByTimeAsync(0);
+
+      expect(adapter.getStatus()).toBe(EngineStatus.READY);
+      expect((adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.isInNavigationReinjectWindow()).toBe(
+        true,
+      );
+      await expect(adapter.getChats()).rejects.toMatchObject({ response: { code: 'ENGINE_PAGE_RELOADING' } });
+    });
+
+    it('is closed by the library ready event as before', () => {
+      jest.useFakeTimers();
+      const adapter = newAdapter();
+      const { client, pupPage } = withNavigatingPage(adapter);
+
+      client.emit('authenticated');
+      navigate(pupPage);
+      client.emit('ready');
+
+      expect(adapter.getStatus()).toBe(EngineStatus.READY);
+      expect((adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.isInNavigationReinjectWindow()).toBe(
+        false,
+      );
+    });
+  });
+
   it('does not promote while the runtime is connected but client info is not populated yet', async () => {
     jest.useFakeTimers();
 
@@ -1769,9 +2765,10 @@ describe('WhatsAppWebJsAdapter ready reconciliation (#251/#273)', () => {
     expect(jest.getTimerCount()).toBe(0);
   });
 
-  // whatsapp-web.js sets `eventsAttached = false` in its constructor (Client.js:109) and flips it only
-  // after attachEventListeners() resolves (Client.js:373). Everything in between — LoadUtils, a poll of
-  // up to 30s for window.WWebJS (Client.js:334), ClientInfo, InterfaceController — is a legitimately
+  // whatsapp-web.js sets `eventsAttached = false` in its constructor (and, with the ready-sync patch, whenever its
+  // post-auth callback starts attaching for a page without the helpers) and flips it only after
+  // attachEventListeners() resolves. Everything in between — LoadUtils, a poll of
+  // up to 30s for window.WWebJS, ClientInfo, InterfaceController — is a legitimately
   // slow attach, not a dead bridge. Reloading inside that window navigates the page out from under the
   // in-flight inject(): the re-inject then dies at getWWebVersion before it re-exposes any of the
   // bridge, and the one-shot guard blocks a retry, so the session is doomed to the deadline (#1081).
@@ -1820,7 +2817,7 @@ describe('WhatsAppWebJsAdapter ready reconciliation (#251/#273)', () => {
 
     expect(reload).toHaveBeenCalledTimes(1);
 
-    // Upstream's window.WWebJS poll alone is 30s (Client.js:334) and is only one stage of the attach.
+    // Upstream's window.WWebJS poll alone is 30s and is only one stage of the attach.
     // The grace has to outlast it, or we go back to aborting healthy attaches; and what remains before
     // the deadline has to outlast it too, or a warranted reload could never finish reinjecting.
     const UPSTREAM_WWEBJS_POLL_MS = 30_000;
@@ -1883,6 +2880,37 @@ describe('WhatsAppWebJsAdapter ready reconciliation (#251/#273)', () => {
     expect(jest.getTimerCount()).toBe(0);
   });
 
+  // The reload only follows a probe that saw CONNECTED, but the page it reboots reports OPENING
+  // while its socket comes back. That reading is caused by the reload, not by broken credentials.
+  it('keeps the credentials when the page the bridge reload rebooted is not yet connected at the deadline', async () => {
+    jest.useFakeTimers();
+
+    const adapter = newAdapter();
+    const getState = jest.fn().mockResolvedValue(WAState.CONNECTED);
+    const reload = jest.fn().mockImplementation(() => {
+      getState.mockResolvedValue(WAState.OPENING);
+      return Promise.resolve(undefined);
+    });
+    const { client, onReady, onStateChanged } = attachFakeClient(adapter, {
+      eventsAttached: false,
+      getState,
+      pupPage: { evaluate: jest.fn().mockResolvedValue(true), reload },
+    });
+    const onError = jest.fn();
+    (adapter as unknown as { callbacks: unknown }).callbacks = { onReady, onStateChanged, onError };
+    // The deadline's non-bridge branch: it deletes the LocalAuth profile and forces a re-pair.
+    const recoverFromStuckAuth = jest.fn().mockResolvedValue(undefined);
+    (adapter as unknown as { recoverFromStuckAuth: unknown }).recoverFromStuckAuth = recoverFromStuckAuth;
+
+    client.emit('authenticated');
+    await jest.advanceTimersByTimeAsync(91_000);
+
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(recoverFromStuckAuth).not.toHaveBeenCalled();
+    expect(adapter.getStatus()).toBe(EngineStatus.FAILED);
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining('event bridge'));
+  });
+
   it('ignores a premature ready emitted before the bridge attached, then promotes on the real one', () => {
     jest.useFakeTimers();
 
@@ -1903,6 +2931,45 @@ describe('WhatsAppWebJsAdapter ready reconciliation (#251/#273)', () => {
     client.emit('ready');
     expect(adapter.getStatus()).toBe(EngineStatus.READY);
     expect(onReady).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops a late ready from the old client while stuck-auth recovery has nulled it', async () => {
+    jest.useFakeTimers();
+    const rm = deferredVoid();
+    const rmSpy = jest.spyOn(fs.promises, 'rm').mockReturnValue(rm.promise);
+
+    const adapter = newAdapter();
+    const { client, onReady } = attachFakeClient(adapter, { destroy: jest.fn().mockResolvedValue(undefined) });
+    client.emit('authenticated');
+
+    const recover = (adapter as unknown as { recoverFromStuckAuth: () => Promise<void> }).recoverFromStuckAuth.bind(
+      adapter,
+    );
+    const recovery = recover();
+    // The client is nulled and the profile rm is still pending: the old page flushes its READY.
+    expect(() => client.emit('ready')).not.toThrow();
+    expect(adapter.getStatus()).toBe(EngineStatus.AUTHENTICATING);
+    expect(onReady).not.toHaveBeenCalled();
+
+    rm.resolve();
+    await recovery;
+    expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED);
+    expect(() => client.emit('ready')).not.toThrow();
+    expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED);
+    expect(onReady).not.toHaveBeenCalled();
+    rmSpy.mockRestore();
+  });
+
+  it('drops a late ready from a client that was torn down', async () => {
+    const adapter = newAdapter();
+    const { client, onReady } = attachFakeClient(adapter, { destroy: jest.fn().mockResolvedValue(undefined) });
+    client.emit('authenticated');
+
+    await adapter.destroy();
+
+    expect(() => client.emit('ready')).not.toThrow();
+    expect(adapter.getStatus()).not.toBe(EngineStatus.READY);
+    expect(onReady).not.toHaveBeenCalled();
   });
 
   it('deduplicates the genuine ready event after reconciliation promotes the adapter', async () => {
@@ -2042,7 +3109,7 @@ describe('WhatsAppWebJsAdapter ready reconciliation (#251/#273)', () => {
     client.emit('authenticated'); // re-fire 80s in — must not restart the window
     await jest.advanceTimersByTimeAsync(11_000); // 91s total since the FIRST authenticated
 
-    expect(adapter.getStatus()).toBe(EngineStatus.AUTHENTICATING);
+    expect(adapter.getStatus()).toBe(EngineStatus.FAILED); // a restore gives up at the deadline
     expect(jest.getTimerCount()).toBe(0); // gave up at 90s; not reset by the re-fire
   });
 
@@ -2116,6 +3183,159 @@ describe('WhatsAppWebJsAdapter ready reconciliation (#251/#273)', () => {
     await qrDone.promise;
     expect(adapter.getStatus()).toBe(EngineStatus.QR_READY);
     expect(onQRCode).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([EngineStatus.AUTHENTICATING, EngineStatus.READY, EngineStatus.ACTION_REQUIRED])(
+    'ignores a QR event while the session is %s',
+    async status => {
+      jest.useFakeTimers();
+      const encode = qrcode.toDataURL as unknown as jest.Mock;
+      encode.mockClear();
+      const adapter = newAdapter();
+      const { client, onStateChanged } = attachFakeClient(adapter);
+      const onQRCode = jest.fn();
+      (adapter as unknown as { callbacks: { onQRCode: jest.Mock } }).callbacks.onQRCode = onQRCode;
+      client.emit('authenticated');
+      if (status === EngineStatus.READY) client.emit('ready');
+      if (status === EngineStatus.ACTION_REQUIRED) {
+        (adapter as unknown as { lifecycle: { setStatus: (status: EngineStatus) => void } }).lifecycle.setStatus(
+          status,
+        );
+      }
+      onStateChanged.mockClear();
+
+      client.emit('qr', '2@buffered');
+      await Promise.resolve();
+
+      expect(encode).not.toHaveBeenCalled();
+      expect(adapter.getStatus()).toBe(status);
+      expect(adapter.getQRCode()).toBeNull();
+      expect(onQRCode).not.toHaveBeenCalled();
+      expect(onStateChanged).not.toHaveBeenCalled();
+    },
+  );
+
+  it('publishes QR rotations while the session is awaiting linking', async () => {
+    (qrcode.toDataURL as unknown as jest.Mock)
+      .mockResolvedValueOnce('data:image/png;base64,FIRSTQR')
+      .mockResolvedValueOnce('data:image/png;base64,NEXTQR');
+    const adapter = newAdapter();
+    const { client } = attachFakeClient(adapter);
+    const onQRCode = jest.fn();
+    (adapter as unknown as { callbacks: { onQRCode: jest.Mock } }).callbacks.onQRCode = onQRCode;
+
+    client.emit('qr', '2@first');
+    await Promise.resolve();
+    expect(adapter.getQRCode()).toBe('data:image/png;base64,FIRSTQR');
+    client.emit('qr', '2@next');
+    await Promise.resolve();
+
+    expect(adapter.getStatus()).toBe(EngineStatus.QR_READY);
+    expect(adapter.getQRCode()).toBe('data:image/png;base64,NEXTQR');
+    expect(onQRCode.mock.calls).toEqual([['data:image/png;base64,FIRSTQR'], ['data:image/png;base64,NEXTQR']]);
+  });
+
+  it.each(['failed', 'replaced', 'teardown'])(
+    'drops a QR whose encode finishes after the client is %s',
+    async state => {
+      let finishEncode!: (value: string) => void;
+      (qrcode.toDataURL as unknown as jest.Mock).mockReturnValueOnce(
+        new Promise<string>(resolve => {
+          finishEncode = resolve;
+        }),
+      );
+      const adapter = newAdapter();
+      const { client, onStateChanged } = attachFakeClient(adapter);
+      const onQRCode = jest.fn();
+      (adapter as unknown as { callbacks: { onQRCode: jest.Mock } }).callbacks.onQRCode = onQRCode;
+      client.emit('qr', '2@rendering');
+      if (state === 'failed') {
+        (adapter as unknown as { lifecycle: { setStatus: (status: EngineStatus) => void } }).lifecycle.setStatus(
+          EngineStatus.FAILED,
+        );
+      } else if (state === 'replaced') {
+        attachFakeClient(adapter);
+        (adapter as unknown as { callbacks: { onQRCode: jest.Mock } }).callbacks.onQRCode = onQRCode;
+      } else {
+        client.destroy = jest.fn().mockResolvedValue(undefined);
+        await adapter.disconnect();
+      }
+      const status = adapter.getStatus();
+      onStateChanged.mockClear();
+
+      finishEncode('data:image/png;base64,LATEQR');
+      await Promise.resolve();
+
+      expect(adapter.getStatus()).toBe(status);
+      expect(adapter.getQRCode()).toBeNull();
+      expect(onQRCode).not.toHaveBeenCalled();
+      expect(onStateChanged).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([EngineStatus.AUTHENTICATING, EngineStatus.READY, EngineStatus.ACTION_REQUIRED])(
+    'drops a QR whose encode finishes after the session becomes %s',
+    async status => {
+      jest.useFakeTimers();
+      let finishEncode!: (value: string) => void;
+      (qrcode.toDataURL as unknown as jest.Mock).mockReturnValueOnce(
+        new Promise<string>(resolve => {
+          finishEncode = resolve;
+        }),
+      );
+      const adapter = newAdapter();
+      const { client, onReady, onStateChanged } = attachFakeClient(adapter, { eventsAttached: true });
+      const onQRCode = jest.fn();
+      (adapter as unknown as { callbacks: { onQRCode: jest.Mock } }).callbacks.onQRCode = onQRCode;
+
+      client.emit('qr', '2@rendering');
+      client.emit('authenticated');
+      if (status === EngineStatus.READY) client.emit('ready');
+      if (status === EngineStatus.ACTION_REQUIRED) {
+        (adapter as unknown as { lifecycle: { setStatus: (status: EngineStatus) => void } }).lifecycle.setStatus(
+          status,
+        );
+      }
+      expect(adapter.getStatus()).toBe(status);
+      onStateChanged.mockClear();
+      finishEncode('data:image/png;base64,LATEQR');
+      await Promise.resolve();
+
+      expect(adapter.getStatus()).toBe(status);
+      expect(adapter.getQRCode()).toBeNull();
+      expect(onQRCode).not.toHaveBeenCalled();
+      expect(onStateChanged).not.toHaveBeenCalled();
+      expect(onReady).toHaveBeenCalledTimes(status === EngineStatus.READY ? 1 : 0);
+      if (status === EngineStatus.READY) {
+        client.pupPage.evaluate.mockResolvedValue([]);
+        await expect(adapter.getChats()).resolves.toEqual([]);
+      }
+    },
+  );
+
+  // The cached QR belongs to the page that produced it. A Chromium crash or tab close while the operator
+  // is looking at the QR is the reachable vector: handlePuppeteerDeath fires at QR_READY, the session
+  // keeps the engine registered across its reconnect backoff, and GET /qr kept answering 200 with a code
+  // whose page is gone instead of the documented 400.
+  it('drops the cached QR when the page dies at QR_READY', async () => {
+    (qrcode.toDataURL as unknown as jest.Mock).mockClear();
+    const adapter = newAdapter();
+    const pupPage = Object.assign(new EventEmitter(), { evaluate: jest.fn().mockResolvedValue(true) });
+    const { client } = attachFakeClient(adapter, { pupPage: pupPage as unknown as FakeClient['pupPage'] });
+    // The death listeners are armed by runInitAttempt, not by setupEventHandlers.
+    (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.attachPuppeteerLifecycleListeners();
+    const qrDone = deferredVoid();
+    (adapter as unknown as { callbacks: { onQRCode: jest.Mock } }).callbacks.onQRCode = jest.fn(() => qrDone.resolve());
+
+    client.emit('qr', '2@abc');
+    await qrDone.promise;
+    expect(adapter.getStatus()).toBe(EngineStatus.QR_READY);
+    expect(adapter.getQRCode()).not.toBeNull();
+
+    pupPage.emit('close');
+
+    expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED);
+    expect(adapter.getQRCode()).toBeNull();
   });
 
   // #982: whatsapp-web.js does NOT destroy the client on LOGOUT — it deletes the auth profile and
@@ -2306,6 +3526,7 @@ describe('WhatsAppWebJsAdapter ready reconciliation (#251/#273)', () => {
     });
     const onDisconnected = jest.fn();
     (adapter as unknown as { callbacks: { onDisconnected?: jest.Mock } }).callbacks.onDisconnected = onDisconnected;
+    markFreshPairing(adapter);
 
     client.emit('authenticated');
     await jest.advanceTimersByTimeAsync(50_000);
@@ -2324,6 +3545,67 @@ describe('WhatsAppWebJsAdapter ready reconciliation (#251/#273)', () => {
     expect(onDisconnected).toHaveBeenCalled();
 
     rmSpy.mockRestore();
+  });
+
+  // #1655: a session can be perfectly healthy for messages and unable to see a single incoming call,
+  // because whatsapp-web.js patches the call collection only when the page's module for it exposes
+  // an `.on` method, and the rest of its evaluate completes either way. The page read that settles
+  // it is one line, so ready says it instead of staying quiet.
+  it('warns at ready when the page carries no call hook', async () => {
+    // The probe only runs on a tree that carries the ready-sync patch; what the installed tree carries is not this
+    // test's concern.
+    const patches = jest.spyOn(patchStatus, 'unappliedPatches').mockReturnValue([]);
+    const adapter = newAdapter();
+    const logger = (adapter as unknown as { logger: { warn: jest.Mock } }).logger;
+    const warnSpy = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    // The probe stringifies the collection's Map.set; an untouched one reports native code.
+    const lifecycle = (
+      adapter as unknown as {
+        lifecycle: { client: unknown; status: EngineStatus; markReadyFromClientInfo: () => void };
+      }
+    ).lifecycle;
+    // The promotion early-returns from a terminal status, and a fresh adapter starts DISCONNECTED.
+    lifecycle.status = EngineStatus.AUTHENTICATING;
+    lifecycle.client = {
+      info: { wid: { user: '628123' }, pushname: 'Tester' },
+      pupPage: { evaluate: jest.fn().mockResolvedValue(false) },
+    };
+
+    lifecycle.markReadyFromClientInfo();
+    await new Promise(resolve => setImmediate(resolve));
+
+    const missing = warnSpy.mock.calls.find(
+      ([, meta]) => (meta as { action?: string })?.action === 'call_hook_missing',
+    );
+    expect(missing).toBeDefined();
+    expect(missing?.[1]).toMatchObject({ sessionId: 'sess-1' });
+    warnSpy.mockRestore();
+    patches.mockRestore();
+  });
+
+  it('stays quiet at ready when the call hook is installed', async () => {
+    const adapter = newAdapter();
+    const logger = (adapter as unknown as { logger: { warn: jest.Mock } }).logger;
+    const warnSpy = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const lifecycle = (
+      adapter as unknown as {
+        lifecycle: { client: unknown; status: EngineStatus; markReadyFromClientInfo: () => void };
+      }
+    ).lifecycle;
+    // The promotion early-returns from a terminal status, and a fresh adapter starts DISCONNECTED.
+    lifecycle.status = EngineStatus.AUTHENTICATING;
+    lifecycle.client = {
+      info: { wid: { user: '628123' }, pushname: 'Tester' },
+      pupPage: { evaluate: jest.fn().mockResolvedValue(true) },
+    };
+
+    lifecycle.markReadyFromClientInfo();
+    await new Promise(resolve => setImmediate(resolve));
+
+    expect(
+      warnSpy.mock.calls.find(([, meta]) => (meta as { action?: string })?.action === 'call_hook_missing'),
+    ).toBeUndefined();
+    warnSpy.mockRestore();
   });
 
   // #981: clearing the auth dir destroys the ONLY copy of the session's WhatsApp credentials, and the
@@ -2361,6 +3643,7 @@ describe('WhatsAppWebJsAdapter ready reconciliation (#251/#273)', () => {
       getState: jest.fn().mockReturnValue(new Promise<never>(() => {})),
       destroy: jest.fn().mockResolvedValue(undefined),
     });
+    markFreshPairing(adapter);
 
     client.emit('authenticated');
     await jest.advanceTimersByTimeAsync(95_000); // past the 90s give-up deadline
@@ -2370,6 +3653,112 @@ describe('WhatsAppWebJsAdapter ready reconciliation (#251/#273)', () => {
     expect(timeout?.[1]).toMatchObject({ sessionId: 'sess-1' });
 
     warnSpy.mockRestore();
+    rmSpy.mockRestore();
+  });
+
+  // A restore never showed a QR, so nothing says its saved credentials are bad; a stuck restore is
+  // usually an incompatible WhatsApp Web build, which deleting the only copy of the link cannot fix.
+  it('keeps the saved credentials of a restored session stuck past the deadline and marks it failed', async () => {
+    jest.useFakeTimers();
+    const rmSpy = jest.spyOn(fs.promises, 'rm').mockResolvedValue(undefined);
+
+    const adapter = newAdapter();
+    const logger = (adapter as unknown as { logger: { error: jest.Mock } }).logger;
+    const errorSpy = jest.spyOn(logger, 'error').mockImplementation(() => undefined);
+    const { client } = attachFakeClient(adapter, {
+      getState: jest.fn().mockReturnValue(new Promise<never>(() => {})),
+      destroy: jest.fn().mockResolvedValue(undefined),
+    });
+    const onError = jest.fn();
+    const onDisconnected = jest.fn();
+    Object.assign((adapter as unknown as { callbacks: object }).callbacks, { onError, onDisconnected });
+
+    client.emit('authenticated'); // no 'qr' first: a restore of saved credentials
+    await jest.advanceTimersByTimeAsync(95_000);
+
+    expect(rmSpy).not.toHaveBeenCalled();
+    expect(adapter.getStatus()).toBe(EngineStatus.FAILED);
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining('credentials were kept'));
+    // A FAILED session has no engine, so a logout answers 400; only a delete clears the credentials.
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining('to pair again, delete it'));
+    expect(onError).not.toHaveBeenCalledWith(expect.stringContaining('log it out'));
+    expect(onDisconnected).not.toHaveBeenCalled();
+    expect(jest.getTimerCount()).toBe(0);
+    const failed = errorSpy.mock.calls.find(
+      ([, , meta]) => (meta as { action?: string })?.action === 'ready_reconcile_timeout_restored',
+    );
+    expect(failed?.[2]).toMatchObject({ sessionId: 'sess-1' });
+
+    errorSpy.mockRestore();
+    rmSpy.mockRestore();
+  });
+
+  it('records a shown QR as a fresh pairing, but not one dropped by a finished adapter', () => {
+    const adapter = newAdapter();
+    const lifecycle = (adapter as unknown as { lifecycle: { qrShown: boolean } }).lifecycle;
+    const { client } = attachFakeClient(adapter);
+
+    client.emit('qr', '2@abc');
+    expect(lifecycle.qrShown).toBe(true);
+
+    const finished = newAdapter();
+    const finishedLifecycle = (finished as unknown as { lifecycle: { qrShown: boolean; disconnectReported: boolean } })
+      .lifecycle;
+    const { client: finishedClient } = attachFakeClient(finished);
+    finishedLifecycle.disconnectReported = true;
+
+    finishedClient.emit('qr', '2@abc');
+    expect(finishedLifecycle.qrShown).toBe(false);
+  });
+
+  it('drops a qr from a client that is no longer the live one', async () => {
+    (qrcode.toDataURL as unknown as jest.Mock).mockClear();
+    const adapter = newAdapter();
+    const lifecycle = (adapter as unknown as { lifecycle: { qrShown: boolean } }).lifecycle;
+    const { client: stale } = attachFakeClient(adapter);
+    const onQRCode = jest.fn();
+    (adapter as unknown as { callbacks: { onQRCode: jest.Mock } }).callbacks.onQRCode = onQRCode;
+    // A replacement client is live while the old one still has its listeners.
+    (adapter as unknown as { client: unknown }).client = new EventEmitter();
+
+    stale.emit('qr', '2@stale');
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(qrcode.toDataURL as unknown as jest.Mock).not.toHaveBeenCalled();
+    expect(lifecycle.qrShown).toBe(false);
+    expect(adapter.getStatus()).not.toBe(EngineStatus.QR_READY);
+    expect(onQRCode).not.toHaveBeenCalled();
+  });
+
+  // The wedged Chromium still writes into the profile being removed; killing it first stops that. The
+  // kill fires the browser's 'disconnected', which must not report a second disconnect mid-removal.
+  it('kills the browser before clearing the saved session, and reports the disconnect once', async () => {
+    const rmSpy = jest.spyOn(fs.promises, 'rm').mockResolvedValue(undefined);
+    const adapter = newAdapter();
+    const pupBrowser = new EventEmitter();
+    const kill = jest.fn(() => pupBrowser.emit('disconnected'));
+    Object.assign(pupBrowser, { process: () => ({ kill }) });
+    attachFakeClient(adapter, {
+      pupBrowser,
+      pupPage: Object.assign(new EventEmitter(), { evaluate: jest.fn().mockResolvedValue(true) }),
+      destroy: jest.fn().mockResolvedValue(undefined),
+    } as never);
+    (adapter as unknown as { lifecycle: { status: EngineStatus } }).lifecycle.status = EngineStatus.AUTHENTICATING;
+    (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.attachPuppeteerLifecycleListeners();
+    const onDisconnected = jest.fn();
+    Object.assign((adapter as unknown as { callbacks: object }).callbacks, {
+      onDisconnected,
+      claimStuckAuthRecovery: () => true,
+    });
+
+    await (adapter as unknown as { recoverFromStuckAuth: () => Promise<void> }).recoverFromStuckAuth.call(adapter);
+
+    expect(kill).toHaveBeenCalledWith('SIGKILL');
+    expect(kill.mock.invocationCallOrder[0]).toBeLessThan(rmSpy.mock.invocationCallOrder[0]);
+    expect(onDisconnected).toHaveBeenCalledTimes(1);
+    expect(onDisconnected).toHaveBeenCalledWith(expect.stringContaining('cleared for re-pairing'));
+
     rmSpy.mockRestore();
   });
 
@@ -2674,7 +4063,7 @@ describe('WhatsAppWebJsAdapter status methods', () => {
           timestamp: 1700000030,
           hasMedia: true,
           _data: { mimetype: 'image/png', size: 3 },
-          downloadMedia,
+          ...onPage(downloadMedia),
         },
       ],
     };
@@ -2692,27 +4081,123 @@ describe('WhatsAppWebJsAdapter status methods', () => {
     expect(result[0].media).toBeUndefined();
     expect(result[1].media).toBeUndefined();
   });
+
+  it('getContactStatuses and getContactStatus skip revoked stories, system notices, and unlisted contentless entries', async () => {
+    const badDownload = jest.fn();
+    const skippedContact = jest.fn().mockResolvedValue({ id: { _serialized: '628999@c.us' } });
+    const filteredBroadcast = {
+      getContact: () => Promise.resolve({ id: { _serialized: '628111@c.us' }, name: 'Alice', pushname: 'Alice' }),
+      msgs: [
+        {
+          id: { _serialized: 'ST_REV' },
+          type: 'revoked',
+          body: '',
+          timestamp: 1700000040,
+          hasMedia: true,
+          ...onPage(badDownload),
+        },
+        {
+          id: { _serialized: 'ST_GP2' },
+          type: 'gp2',
+          body: 'notice',
+          timestamp: 1700000041,
+          hasMedia: false,
+        },
+        {
+          id: { _serialized: 'ST_E2E' },
+          type: 'e2e_notification',
+          body: '',
+          timestamp: 1700000042,
+          hasMedia: false,
+        },
+        {
+          id: { _serialized: 'ST_UNLISTED_EMPTY' },
+          type: 'future_story_notice',
+          body: '',
+          timestamp: 1700000043,
+          hasMedia: false,
+        },
+        {
+          id: { _serialized: 'ST_UNLISTED_TEXT' },
+          type: 'future_story_kind',
+          body: 'still text',
+          timestamp: 1700000044,
+          hasMedia: false,
+        },
+        {
+          id: { _serialized: 'ST_INTERACTIVE' },
+          type: 'interactive',
+          body: '',
+          timestamp: 1700000045,
+          hasMedia: false,
+        },
+        {
+          id: { _serialized: 'ST_OK' },
+          type: 'chat',
+          body: 'hello story',
+          timestamp: 1700000046,
+          hasMedia: false,
+        },
+      ],
+    };
+    const revokedOnlyBroadcast = {
+      getContact: skippedContact,
+      msgs: [{ id: { _serialized: 'ST_REV_ONLY' }, type: 'revoked', body: '', timestamp: 1700000050, hasMedia: false }],
+    };
+
+    const getBroadcasts = jest.fn().mockResolvedValue([revokedOnlyBroadcast, filteredBroadcast]);
+    const getBroadcastById = jest.fn().mockResolvedValue(filteredBroadcast);
+
+    const all = await readyAdapter({ sendMessage: jest.fn(), getBroadcasts }).getContactStatuses();
+    const one = await readyAdapter({ sendMessage: jest.fn(), getBroadcastById }).getContactStatus('628111@c.us');
+
+    expect(all.map(s => s.id)).toEqual(['ST_UNLISTED_TEXT', 'ST_INTERACTIVE', 'ST_OK']);
+    expect(one.map(s => s.id)).toEqual(['ST_UNLISTED_TEXT', 'ST_INTERACTIVE', 'ST_OK']);
+    expect(badDownload).not.toHaveBeenCalled();
+    expect(skippedContact).not.toHaveBeenCalled();
+  });
 });
 
-describe('resolveWebVersionPin (#251/#488 — explicit pin + auto-resolve current WA-Web build)', () => {
-  const orig = { v: process.env.WWEBJS_WEB_VERSION, p: process.env.WWEBJS_WEB_VERSION_REMOTE_PATH };
+describe('resolveWebVersionPin (#251/#488: explicit pin + opt-in auto-resolve current WA-Web build)', () => {
+  const orig = {
+    v: process.env.WWEBJS_WEB_VERSION,
+    p: process.env.WWEBJS_WEB_VERSION_REMOTE_PATH,
+    sha: process.env.WWEBJS_WEB_VERSION_SHA256,
+    allow: process.env.WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED,
+  };
   const fetcherFor = (currentVersion: unknown, ok = true) =>
     jest.fn(() =>
       Promise.resolve({ ok, status: ok ? 200 : 500, json: () => Promise.resolve({ currentVersion }) }),
     ) as unknown as typeof fetch;
 
-  beforeEach(() => __resetWebVersionCache());
+  beforeEach(() => {
+    __resetWebVersionCache();
+    delete process.env.WWEBJS_WEB_VERSION_SHA256;
+    delete process.env.WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED;
+  });
   afterEach(() => {
     __resetWebVersionCache();
     if (orig.v === undefined) delete process.env.WWEBJS_WEB_VERSION;
     else process.env.WWEBJS_WEB_VERSION = orig.v;
     if (orig.p === undefined) delete process.env.WWEBJS_WEB_VERSION_REMOTE_PATH;
     else process.env.WWEBJS_WEB_VERSION_REMOTE_PATH = orig.p;
+    if (orig.sha === undefined) delete process.env.WWEBJS_WEB_VERSION_SHA256;
+    else process.env.WWEBJS_WEB_VERSION_SHA256 = orig.sha;
+    if (orig.allow === undefined) delete process.env.WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED;
+    else process.env.WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED = orig.allow;
   });
 
-  it('pins the explicit version without any network call when set', async () => {
+  it('defaults unset WWEBJS_WEB_VERSION to native (undefined) with zero network calls', async () => {
+    delete process.env.WWEBJS_WEB_VERSION;
+    const fetcher = fetcherFor('SHOULD-NOT-BE-USED');
+    expect(await resolveWebVersionPin(fetcher)).toBeUndefined();
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('pins the explicit version without any network call when opted into unverified remote HTML', async () => {
     delete process.env.WWEBJS_WEB_VERSION_REMOTE_PATH;
     process.env.WWEBJS_WEB_VERSION = '2.3000.1041203030-alpha';
+    process.env.WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED = 'true';
     const fetcher = fetcherFor('SHOULD-NOT-BE-USED');
     expect(await resolveWebVersionPin(fetcher)).toEqual({
       webVersion: '2.3000.1041203030-alpha',
@@ -2727,6 +4212,7 @@ describe('resolveWebVersionPin (#251/#488 — explicit pin + auto-resolve curren
 
   it('honors a custom WWEBJS_WEB_VERSION_REMOTE_PATH template ({version} placeholder)', async () => {
     process.env.WWEBJS_WEB_VERSION = '2.9999.0';
+    process.env.WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED = 'true';
     process.env.WWEBJS_WEB_VERSION_REMOTE_PATH = 'https://cdn.example.com/wa/{version}.html';
     expect((await resolveWebVersionPin(fetcherFor('x')))?.webVersionCache.remotePath).toBe(
       'https://cdn.example.com/wa/2.9999.0.html',
@@ -2740,11 +4226,11 @@ describe('resolveWebVersionPin (#251/#488 — explicit pin + auto-resolve curren
     expect(fetcher).not.toHaveBeenCalled();
   });
 
-  it.each(['', 'auto', 'latest'])(
-    'auto-resolves the current wa-version build when WWEBJS_WEB_VERSION=%p (the #488 fix)',
+  it.each(['auto', 'latest'])(
+    'auto-resolves the current wa-version build when WWEBJS_WEB_VERSION=%p and WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED=true',
     async value => {
-      if (value === '') delete process.env.WWEBJS_WEB_VERSION;
-      else process.env.WWEBJS_WEB_VERSION = value;
+      process.env.WWEBJS_WEB_VERSION = value;
+      process.env.WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED = 'true';
       const pin = await resolveWebVersionPin(fetcherFor('2.3000.1042251103-alpha'));
       expect(pin?.webVersion).toBe('2.3000.1042251103-alpha');
       expect(pin?.webVersionCache.remotePath).toContain('2.3000.1042251103-alpha.html');
@@ -2752,12 +4238,14 @@ describe('resolveWebVersionPin (#251/#488 — explicit pin + auto-resolve curren
   );
 
   it('falls back to native auto-select (undefined) when the wa-version fetch fails', async () => {
-    delete process.env.WWEBJS_WEB_VERSION;
+    process.env.WWEBJS_WEB_VERSION = 'auto';
+    process.env.WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED = 'true';
     expect(await resolveWebVersionPin(fetcherFor(null, false))).toBeUndefined();
   });
 
   it('caches the resolved current version (fetches once across calls)', async () => {
-    delete process.env.WWEBJS_WEB_VERSION;
+    process.env.WWEBJS_WEB_VERSION = 'auto';
+    process.env.WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED = 'true';
     const fetcher = fetcherFor('2.3000.1042251103-alpha');
     await resolveWebVersionPin(fetcher);
     await resolveWebVersionPin(fetcher);
@@ -2765,7 +4253,8 @@ describe('resolveWebVersionPin (#251/#488 — explicit pin + auto-resolve curren
   });
 
   it('rate-limits a transient failure (no refetch within the backoff window) but does NOT cache it permanently', async () => {
-    delete process.env.WWEBJS_WEB_VERSION;
+    process.env.WWEBJS_WEB_VERSION = 'auto';
+    process.env.WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED = 'true';
     expect(await resolveWebVersionPin(fetcherFor(null, false))).toBeUndefined(); // transient failure
 
     // Within the backoff window: a 2nd call returns undefined WITHOUT another network fetch.
@@ -2773,8 +4262,7 @@ describe('resolveWebVersionPin (#251/#488 — explicit pin + auto-resolve curren
     expect(await resolveWebVersionPin(blocked)).toBeUndefined();
     expect(blocked).not.toHaveBeenCalled();
 
-    // After the window elapses (reset simulates it / a process restart): it retries and resolves —
-    // the failure was never permanently cached (#488 must-fix preserved).
+    // After the window elapses (reset simulates it / a process restart): it retries and resolves.
     __resetWebVersionCache();
     const ok = fetcherFor('2.3000.1042251103-alpha');
     const pin = await resolveWebVersionPin(ok);
@@ -2783,7 +4271,8 @@ describe('resolveWebVersionPin (#251/#488 — explicit pin + auto-resolve curren
   });
 
   it('dedupes concurrent in-flight resolves into a single fetch', async () => {
-    delete process.env.WWEBJS_WEB_VERSION;
+    process.env.WWEBJS_WEB_VERSION = 'auto';
+    process.env.WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED = 'true';
     const fetcher = fetcherFor('2.3000.1042251103-alpha');
     const [a, b] = await Promise.all([resolveWebVersionPin(fetcher), resolveWebVersionPin(fetcher)]);
     expect(a?.webVersion).toBe('2.3000.1042251103-alpha');
@@ -2793,16 +4282,34 @@ describe('resolveWebVersionPin (#251/#488 — explicit pin + auto-resolve curren
 });
 
 describe('getEffectiveWebVersionInfo (#488 — surface the running WA-Web build to the dashboard)', () => {
-  const orig = process.env.WWEBJS_WEB_VERSION;
-  beforeEach(() => __resetWebVersionCache());
+  const orig = {
+    v: process.env.WWEBJS_WEB_VERSION,
+    sha: process.env.WWEBJS_WEB_VERSION_SHA256,
+    allow: process.env.WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED,
+  };
+  beforeEach(() => {
+    __resetWebVersionCache();
+    delete process.env.WWEBJS_WEB_VERSION_SHA256;
+    delete process.env.WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED;
+  });
   afterEach(() => {
     __resetWebVersionCache();
-    if (orig === undefined) delete process.env.WWEBJS_WEB_VERSION;
-    else process.env.WWEBJS_WEB_VERSION = orig;
+    if (orig.v === undefined) delete process.env.WWEBJS_WEB_VERSION;
+    else process.env.WWEBJS_WEB_VERSION = orig.v;
+    if (orig.sha === undefined) delete process.env.WWEBJS_WEB_VERSION_SHA256;
+    else process.env.WWEBJS_WEB_VERSION_SHA256 = orig.sha;
+    if (orig.allow === undefined) delete process.env.WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED;
+    else process.env.WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED = orig.allow;
   });
 
-  it('reports an explicitly pinned env version', () => {
+  it('reports native by default when WWEBJS_WEB_VERSION is unset', () => {
+    delete process.env.WWEBJS_WEB_VERSION;
+    expect(getEffectiveWebVersionInfo()).toEqual({ version: null, source: 'native' });
+  });
+
+  it('reports an explicitly pinned env version when verified or opted in', () => {
     process.env.WWEBJS_WEB_VERSION = '2.3000.1041203030-alpha';
+    process.env.WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED = 'true';
     expect(getEffectiveWebVersionInfo()).toEqual({ version: '2.3000.1041203030-alpha', source: 'pinned' });
   });
 
@@ -2811,8 +4318,9 @@ describe('getEffectiveWebVersionInfo (#488 — surface the running WA-Web build 
     expect(getEffectiveWebVersionInfo()).toEqual({ version: null, source: 'native' });
   });
 
-  it('reports the auto-resolved current build once resolution has run', async () => {
-    delete process.env.WWEBJS_WEB_VERSION;
+  it('reports the auto-resolved current build once opt-in resolution has run', async () => {
+    process.env.WWEBJS_WEB_VERSION = 'auto';
+    process.env.WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED = 'true';
     expect(getEffectiveWebVersionInfo()).toEqual({ version: null, source: 'auto' });
     await resolveWebVersionPin(
       jest.fn(() =>
@@ -2861,6 +4369,17 @@ describe('resolveAuthTimeoutMs (#353 — configurable first-boot init wait)', ()
     process.env.WWEBJS_AUTH_TIMEOUT_MS = '600000';
     expect(resolveAuthTimeoutMs()).toBe(600000);
   });
+
+  // The outer init deadline is a setTimeout, and Node fires any delay above 2^31-1 after 1 ms: every
+  // start on either engine was then a 504. The auth value handed to whatsapp-web.js is held to the same limit,
+  // since the library arms a Puppeteer timer with it (see auth-timeout-timer-ceiling.spec.ts).
+  it('keeps the derived init deadline within what a Node timer can hold', () => {
+    process.env.WWEBJS_AUTH_TIMEOUT_MS = '3000000000';
+    expect(resolveAuthTimeoutMs()).toBe(2_147_483_647);
+    expect(resolveEngineInitTimeoutMs()).toBe(2_147_483_647);
+    process.env.WWEBJS_AUTH_TIMEOUT_MS = '600000';
+    expect(resolveEngineInitTimeoutMs()).toBe(630000);
+  });
 });
 
 describe('WhatsAppWebJsAdapter inbound media (MEDIA_DOWNLOAD_ENABLED=false)', () => {
@@ -2888,7 +4407,7 @@ describe('WhatsAppWebJsAdapter inbound media (MEDIA_DOWNLOAD_ENABLED=false)', ()
     (adapter as unknown as { client: unknown }).client = client;
     const onMessage = jest.fn();
     (adapter as unknown as { callbacks: unknown }).callbacks = { onMessage };
-    (adapter as unknown as { setupEventHandlers: () => void }).setupEventHandlers();
+    (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.setupEventHandlers();
 
     const mockMsg = {
       id: { _serialized: 'MEDIA_OFF_1' },
@@ -2934,7 +4453,7 @@ describe('WhatsAppWebJsAdapter inbound media (MEDIA_DOWNLOAD_ENABLED=false)', ()
     (adapter as unknown as { client: unknown }).client = client;
     const onMessage = jest.fn();
     (adapter as unknown as { callbacks: unknown }).callbacks = { onMessage };
-    (adapter as unknown as { setupEventHandlers: () => void }).setupEventHandlers();
+    (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.setupEventHandlers();
 
     const mockMsg = {
       id: { _serialized: 'CALL_1' },
@@ -2976,7 +4495,7 @@ describe('WhatsAppWebJsAdapter inbound media (MEDIA_DOWNLOAD_ENABLED=false)', ()
     (adapter as unknown as { client: unknown }).client = client;
     const onMessageCreate = jest.fn();
     (adapter as unknown as { callbacks: unknown }).callbacks = { onMessageCreate };
-    (adapter as unknown as { setupEventHandlers: () => void }).setupEventHandlers();
+    (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.setupEventHandlers();
 
     const mockMsg = {
       id: { _serialized: 'OWN_MEDIA_1' },
@@ -2988,7 +4507,7 @@ describe('WhatsAppWebJsAdapter inbound media (MEDIA_DOWNLOAD_ENABLED=false)', ()
       fromMe: true,
       hasMedia: true,
       _data: { mimetype: 'image/png', size: 3 },
-      downloadMedia: jest.fn().mockResolvedValue({ mimetype: 'image/png', data: 'QUJD', filename: 'a.png' }),
+      ...onPage(jest.fn().mockResolvedValue({ mimetype: 'image/png', data: 'QUJD', filename: 'a.png' })),
       getContact: jest.fn().mockResolvedValue(null),
       hasQuotedMsg: false,
     };
@@ -3008,7 +4527,96 @@ describe('WhatsAppWebJsAdapter inbound media (MEDIA_DOWNLOAD_ENABLED=false)', ()
     expect(msg.media?.omitted).toBeUndefined();
   });
 
-  it('still emits the echo (without media) when the own-send media download fails', async () => {
+  it('logs an own-send echo whose base cannot be built instead of dropping it silently', async () => {
+    // The echo runs in an async function whose rejection holdWhileProcessing consumes, so an unreadable
+    // `to` (a WhatsApp Web build renaming the field) vanished without a log line or the unhandled-rejection
+    // metric. The incoming handler logs the same defect; the echo must too. It is not admitted either, since
+    // its chat is unknown, so there is no ticket to settle.
+    const adapter = new WhatsAppWebJsAdapter({
+      sessionId: 'sess-echo-unreadable',
+      sessionDataPath: './data/sessions',
+      puppeteer: {},
+    });
+    const logger = (adapter as unknown as { logger: { error: jest.Mock } }).logger;
+    const errorSpy = jest.spyOn(logger, 'error').mockImplementation(() => undefined);
+    const client = Object.assign(new EventEmitter(), {
+      info: { wid: { user: '628123' }, pushname: 'Tester' },
+      getState: jest.fn().mockResolvedValue(WAState.CONNECTED),
+      pupPage: { evaluate: jest.fn().mockResolvedValue(true) },
+    });
+    (adapter as unknown as { client: unknown }).client = client;
+    const onMessageCreate = jest.fn();
+    const admitInbound = jest.fn();
+    (adapter as unknown as { callbacks: unknown }).callbacks = { onMessageCreate, admitInbound };
+    (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.setupEventHandlers();
+
+    client.emit('message_create', {
+      id: { _serialized: 'OWN_UNREADABLE_1' },
+      from: '628123@c.us',
+      to: undefined,
+      body: '',
+      type: 'chat',
+      timestamp: 1700000074,
+      fromMe: true,
+      hasMedia: false,
+      hasQuotedMsg: false,
+    });
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+
+    expect(onMessageCreate).not.toHaveBeenCalled();
+    expect(admitInbound).not.toHaveBeenCalled();
+    expect(errorSpy).toHaveBeenCalledWith('Error processing outgoing message', expect.stringContaining('endsWith'));
+  });
+
+  it('does not download the media of an own status post echo', async () => {
+    // The echo consumer drops status posts, so the blob was fetched in full, held an inbound limiter
+    // slot, and was thrown away.
+    process.env[ENV] = 'true';
+    const adapter = new WhatsAppWebJsAdapter({
+      sessionId: 'sess-echo-status',
+      sessionDataPath: './data/sessions',
+      puppeteer: {},
+    });
+    const client = Object.assign(new EventEmitter(), {
+      info: { wid: { user: '628123' }, pushname: 'Tester' },
+      getState: jest.fn().mockResolvedValue(WAState.CONNECTED),
+      pupPage: { evaluate: jest.fn().mockResolvedValue(true) },
+    });
+    (adapter as unknown as { client: unknown }).client = client;
+    const onMessageCreate = jest.fn();
+    (adapter as unknown as { callbacks: unknown }).callbacks = { onMessageCreate };
+    (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.setupEventHandlers();
+
+    const mockMsg = {
+      id: { _serialized: 'OWN_STATUS_1' },
+      from: '628123@c.us',
+      to: 'status@broadcast',
+      body: '',
+      type: 'image',
+      timestamp: 1700000072,
+      fromMe: true,
+      hasMedia: true,
+      _data: { mimetype: 'image/png', size: 3 },
+      ...onPage(jest.fn().mockResolvedValue({ mimetype: 'image/png', data: 'QUJD', filename: 'a.png' })),
+      hasQuotedMsg: false,
+    };
+
+    client.emit('message_create', mockMsg);
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+
+    expect(onMessageCreate).toHaveBeenCalledTimes(1);
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access
+    expect((onMessageCreate.mock.calls[0][0] as { isStatusBroadcast?: boolean }).isStatusBroadcast).toBe(true);
+    expect(mockMsg.downloadMedia).not.toHaveBeenCalled();
+  });
+
+  it('emits the echo with the omitted marker when the own-send media download fails', async () => {
+    // Pinned on: the disabled exit builds an identical marker, so an ambient 'false' would let this
+    // pass without ever attempting a download. The describe's afterEach restores it.
+    process.env[ENV] = 'true';
+
     const adapter = new WhatsAppWebJsAdapter({
       sessionId: 'sess-echo-media-fail',
       sessionDataPath: './data/sessions',
@@ -3022,7 +4630,7 @@ describe('WhatsAppWebJsAdapter inbound media (MEDIA_DOWNLOAD_ENABLED=false)', ()
     (adapter as unknown as { client: unknown }).client = client;
     const onMessageCreate = jest.fn();
     (adapter as unknown as { callbacks: unknown }).callbacks = { onMessageCreate };
-    (adapter as unknown as { setupEventHandlers: () => void }).setupEventHandlers();
+    (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.setupEventHandlers();
 
     const mockMsg = {
       id: { _serialized: 'OWN_MEDIA_2' },
@@ -3034,7 +4642,7 @@ describe('WhatsAppWebJsAdapter inbound media (MEDIA_DOWNLOAD_ENABLED=false)', ()
       fromMe: true,
       hasMedia: true,
       _data: { mimetype: 'image/png', size: 3 },
-      downloadMedia: jest.fn().mockRejectedValue(new Error('media gone')),
+      ...onPage(jest.fn().mockRejectedValue(new Error('media gone'))),
       getContact: jest.fn().mockResolvedValue(null),
       hasQuotedMsg: false,
     };
@@ -3046,9 +4654,217 @@ describe('WhatsAppWebJsAdapter inbound media (MEDIA_DOWNLOAD_ENABLED=false)', ()
     expect(onMessageCreate).toHaveBeenCalledTimes(1);
     // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access
     const msg = onMessageCreate.mock.calls[0][0] as { media?: unknown };
-    // The failure is contained at the call site: the echo still fires, just without the media field
-    // (the omitted marker is synthesized downstream, in SessionService's persistence).
-    expect(msg.media).toBeUndefined();
+    // The failure is contained in capInboundMediaFor: the echo still fires, carrying the declared-only
+    // marker so a consumer can tell "the image was lost" from "there was no image".
+    expect(msg.media).toEqual({ mimetype: 'image/png', omitted: true, sizeBytes: 3 });
+    expect(mockMsg.downloadMedia).toHaveBeenCalled(); // the disabled exit builds the same marker
+  });
+
+  it('emits the omitted marker when an inbound media download fails', async () => {
+    // The received path guards its assignment with `if (capped)`, so it drops the field on its own if the
+    // adapter ever stops returning an envelope. A webhook consumer filtering on hasMedia sees nothing then.
+    process.env[ENV] = 'true';
+
+    const adapter = new WhatsAppWebJsAdapter({
+      sessionId: 'sess-inbound-media-fail',
+      sessionDataPath: './data/sessions',
+      puppeteer: {},
+    });
+    const client = Object.assign(new EventEmitter(), {
+      info: { wid: { user: '628123' }, pushname: 'Tester' },
+      getState: jest.fn().mockResolvedValue(WAState.CONNECTED),
+      pupPage: { evaluate: jest.fn().mockResolvedValue(true) },
+    });
+    (adapter as unknown as { client: unknown }).client = client;
+    const onMessage = jest.fn();
+    (adapter as unknown as { callbacks: unknown }).callbacks = { onMessage };
+    (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.setupEventHandlers();
+
+    const mockMsg = {
+      id: { _serialized: 'IN_MEDIA_FAIL_1' },
+      from: '628111@c.us',
+      to: '628123@c.us',
+      body: '',
+      type: 'image',
+      timestamp: 1700000080,
+      fromMe: false,
+      hasMedia: true,
+      _data: { mimetype: 'image/jpeg', size: 2048 },
+      // The minified page-side throw a WhatsApp Web build surfaces through Puppeteer.
+      ...onPage(jest.fn().mockRejectedValue(new Error('t: t'))),
+      getContact: jest.fn().mockResolvedValue(null),
+      hasQuotedMsg: false,
+    };
+
+    client.emit('message', mockMsg);
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+
+    expect(onMessage).toHaveBeenCalledTimes(1);
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access
+    const msg = onMessage.mock.calls[0][0] as { media?: unknown; type?: string };
+    expect(msg.type).toBe('image');
+    expect(msg.media).toEqual({ mimetype: 'image/jpeg', omitted: true, sizeBytes: 2048 });
+    expect(mockMsg.downloadMedia).toHaveBeenCalled(); // the disabled exit builds the same marker
+  });
+});
+
+describe('WhatsAppWebJsAdapter chat_archived (chat.update)', () => {
+  it('registers the chat events on the client it builds', () => {
+    const adapter = new WhatsAppWebJsAdapter({
+      sessionId: 'sess-chat-update-test',
+      sessionDataPath: './data/sessions',
+      puppeteer: {},
+    });
+    const client = Object.assign(new EventEmitter(), {
+      info: { wid: { _serialized: 'me@c.us', user: '628123' }, pushname: 'Tester' },
+      getState: jest.fn().mockResolvedValue(WAState.CONNECTED),
+      pupPage: { evaluate: jest.fn().mockResolvedValue(true) },
+    });
+    (adapter as unknown as { client: unknown }).client = client;
+    const onChatUpdate = jest.fn();
+    (adapter as unknown as { callbacks: unknown }).callbacks = { onChatUpdate };
+    (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.setupEventHandlers();
+
+    client.emit('chat_archived', { id: { _serialized: 'peer@c.us' }, isMuted: false, muteExpiration: 0 }, true, false);
+
+    expect(onChatUpdate).toHaveBeenCalledWith({ chatId: 'peer@c.us', muted: false, archived: true });
+  });
+});
+
+describe('WhatsAppWebJsAdapter vote_update (poll.vote)', () => {
+  const wireVoteHandler = (): { onPollVote: jest.Mock; client: EventEmitter } => {
+    const adapter = new WhatsAppWebJsAdapter({
+      sessionId: 'sess-vote-test',
+      sessionDataPath: './data/sessions',
+      puppeteer: {},
+    });
+    const client = Object.assign(new EventEmitter(), {
+      info: { wid: { _serialized: 'me@c.us', user: '628123' }, pushname: 'Tester' },
+      getState: jest.fn().mockResolvedValue(WAState.CONNECTED),
+      pupPage: { evaluate: jest.fn().mockResolvedValue(true) },
+    });
+    (adapter as unknown as { client: unknown }).client = client;
+    const onPollVote = jest.fn();
+    (adapter as unknown as { callbacks: unknown }).callbacks = { onPollVote };
+    (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.setupEventHandlers();
+    return { onPollVote, client };
+  };
+
+  // The shape `PollVote` builds: `voter` and `parentMsgKey` are raw page-context Wids, and
+  // `parentMessage` a Message built from the poll creation message (or from nothing).
+  const ownPoll = {
+    id: { _serialized: 'true_peer@c.us_POLL1' },
+    from: 'me@c.us',
+    to: 'peer@c.us',
+    fromMe: true,
+    pollName: 'Did you finish the report?',
+  };
+  const vote = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+    voter: { _serialized: 'peer@c.us' },
+    selectedOptions: [{ name: 'Done', localId: 0 }],
+    interractedAtTs: 1786000000123,
+    parentMessage: ownPoll,
+    parentMsgKey: { _serialized: 'true_peer@c.us_POLL1', remote: { _serialized: 'peer@c.us' } },
+    ...overrides,
+  });
+
+  it('maps a vote on a poll the account sent to the neutral event', () => {
+    const { onPollVote, client } = wireVoteHandler();
+
+    client.emit('vote_update', vote());
+
+    expect(onPollVote).toHaveBeenCalledWith({
+      pollMessageId: 'true_peer@c.us_POLL1',
+      chatId: 'peer@c.us',
+      voterId: 'peer@c.us',
+      selectedOptions: ['Done'],
+      pollName: 'Did you finish the report?',
+      timestamp: 1786000000,
+      timestampMs: 1786000000123,
+    });
+  });
+
+  it('takes the chat from the sender of a poll the account received in a group', () => {
+    const { onPollVote, client } = wireVoteHandler();
+    const groupPoll = { ...ownPoll, from: '120363000000000001@g.us', to: 'me@c.us', fromMe: false };
+
+    client.emit('vote_update', vote({ parentMessage: groupPoll, voter: { _serialized: 'member@lid' } }));
+
+    expect(onPollVote).toHaveBeenCalledWith(
+      expect.objectContaining({ chatId: '120363000000000001@g.us', voterId: 'member@lid' }),
+    );
+  });
+
+  it('reports a cleared vote as an empty selection', () => {
+    const { onPollVote, client } = wireVoteHandler();
+
+    client.emit('vote_update', vote({ selectedOptions: [] }));
+
+    expect(onPollVote).toHaveBeenCalledWith(expect.objectContaining({ selectedOptions: [] }));
+  });
+
+  it('falls back to the poll key for a cleared vote when WhatsApp Web no longer holds the poll', () => {
+    const { onPollVote, client } = wireVoteHandler();
+
+    // Without the creation message, PollVote builds an empty Message from the poll key alone.
+    client.emit('vote_update', vote({ parentMessage: {}, selectedOptions: [], voter: { $1: 'peer@c.us' } }));
+
+    const event = (onPollVote.mock.calls as Array<[Record<string, unknown>]>)[0][0];
+    expect(event).toEqual({
+      pollMessageId: 'true_peer@c.us_POLL1',
+      chatId: 'peer@c.us',
+      voterId: 'peer@c.us',
+      selectedOptions: [],
+      timestamp: 1786000000,
+      timestampMs: 1786000000123,
+    });
+    expect(event).not.toHaveProperty('pollName');
+  });
+
+  it('skips a vote whose options WhatsApp Web cannot name, rather than reporting it as a cleared vote', () => {
+    const { onPollVote, client } = wireVoteHandler();
+
+    // Without the creation message PollVote keeps only local option ids, so the choice is unknown.
+    client.emit(
+      'vote_update',
+      vote({ parentMessage: {}, selectedOptions: [{ name: undefined, localId: 1 }], voter: { $1: 'peer@c.us' } }),
+    );
+
+    expect(onPollVote).not.toHaveBeenCalled();
+  });
+
+  it('logs and drops a malformed vote instead of throwing into the client', () => {
+    const { onPollVote, client } = wireVoteHandler();
+
+    expect(() => client.emit('vote_update', null)).not.toThrow();
+    expect(onPollVote).not.toHaveBeenCalled();
+  });
+
+  it('bounds option texts, option count, and poll name on vote_update', () => {
+    const { onPollVote, client } = wireVoteHandler();
+    const longOption = 'A'.repeat(1100);
+    const longPollName = 'P'.repeat(1100);
+    const selectedOptions = Array.from({ length: 35 }, (_, i) => ({
+      name: i === 0 ? longOption : `Option ${i}`,
+      localId: i,
+    }));
+
+    client.emit(
+      'vote_update',
+      vote({
+        selectedOptions,
+        parentMessage: { ...ownPoll, pollName: longPollName },
+      }),
+    );
+
+    expect(onPollVote).toHaveBeenCalledTimes(1);
+    const event = (onPollVote.mock.calls as Array<[Record<string, unknown>]>)[0][0];
+    const bounded = event.selectedOptions as string[];
+    expect(bounded).toHaveLength(32);
+    expect(bounded[0]).toBe('A'.repeat(1024));
+    expect(bounded[31]).toBe('Option 31');
+    expect(event.pollName).toBe('P'.repeat(1024));
   });
 });
 
@@ -3067,7 +4883,7 @@ describe('WhatsAppWebJsAdapter message_reaction (id resolution across WA Web bui
     (adapter as unknown as { client: unknown }).client = client;
     const onMessageReaction = jest.fn();
     (adapter as unknown as { callbacks: unknown }).callbacks = { onMessageReaction };
-    (adapter as unknown as { setupEventHandlers: () => void }).setupEventHandlers();
+    (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.setupEventHandlers();
     return { onMessageReaction, client };
   };
 
@@ -3076,10 +4892,10 @@ describe('WhatsAppWebJsAdapter message_reaction (id resolution across WA Web bui
     return calls[0][0];
   };
 
-  const emitReaction = (client: EventEmitter, msgId: unknown): void => {
+  const emitReaction = (client: EventEmitter, msgId: unknown, key: object = { remote: 'peer@c.us' }): void => {
     client.emit('message_reaction', {
       msgId,
-      id: { remote: 'peer@c.us' },
+      id: key,
       reaction: '👍',
       senderId: 'peer@c.us',
     });
@@ -3112,6 +4928,31 @@ describe('WhatsAppWebJsAdapter message_reaction (id resolution across WA Web bui
     // condition from the where-clause — which would match an unrelated row.
     expect(reactionArg(onMessageReaction).messageId).toBe('');
   });
+
+  // The reaction's key crosses the page boundary as JSON, so a chat id WhatsApp Web keeps as a Wid object arrives
+  // as an object; downstream compares chatId as a string and publishes it in the message.reaction payload.
+  it.each([
+    ['a string', 'peer@c.us'],
+    ['an object with _serialized', { _serialized: 'peer@c.us', user: 'peer', server: 'c.us' }],
+    ['an object on a build that renamed _serialized (#747)', { $1: 'peer@c.us' }],
+  ])('reads the chat id of a reaction whose remote arrives as %s', (_how, remote) => {
+    const { onMessageReaction, client } = wireReactionHandler();
+
+    emitReaction(client, { _serialized: 'REACTED_MSG' }, { remote });
+
+    expect(reactionArg(onMessageReaction).chatId).toBe('peer@c.us');
+  });
+
+  it.each([
+    ['missing', {}],
+    ['an object with no readable id', { remote: {} }],
+  ])('emits the empty chat id, never undefined or an object, when the remote is %s', (_how, key) => {
+    const { onMessageReaction, client } = wireReactionHandler();
+
+    emitReaction(client, { _serialized: 'REACTED_MSG' }, key);
+
+    expect(reactionArg(onMessageReaction).chatId).toBe('');
+  });
 });
 
 describe('WhatsAppWebJsAdapter message_revoke_everyone (forwards the original deleted id as revokedId)', () => {
@@ -3129,7 +4970,7 @@ describe('WhatsAppWebJsAdapter message_revoke_everyone (forwards the original de
     (adapter as unknown as { client: unknown }).client = client;
     const onMessageRevoked = jest.fn();
     (adapter as unknown as { callbacks: unknown }).callbacks = { onMessageRevoked };
-    (adapter as unknown as { setupEventHandlers: () => void }).setupEventHandlers();
+    (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.setupEventHandlers();
     return { onMessageRevoked, client };
   };
 
@@ -3208,9 +5049,33 @@ describe('WhatsAppWebJsAdapter message_edit', () => {
     (adapter as unknown as { client: unknown }).client = client;
     const onMessageEdited = jest.fn();
     (adapter as unknown as { callbacks: unknown }).callbacks = { onMessageEdited };
-    (adapter as unknown as { setupEventHandlers: () => void }).setupEventHandlers();
+    (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.setupEventHandlers();
     return { onMessageEdited, client };
   };
+
+  // The client emits `new Message(client, model)` with the model serialized inside WhatsApp Web's change:body or
+  // change:caption handler, so it holds the values after the change (Client.js, onEditMessageEvent). Built here
+  // with the real structure, whose `body` is the caption of a message with a file and the body attribute otherwise.
+  const WwebjsMessage = jest.requireActual<{ Message: new (client: unknown, data: object) => unknown }>(
+    'whatsapp-web.js',
+  ).Message;
+  const changed = (client: EventEmitter, model: Record<string, unknown>, newBody: unknown, prevBody: unknown): void => {
+    client.emit(
+      'message_edit',
+      new WwebjsMessage(client, {
+        id: { id: 'EDIT1', remote: 'peer@c.us', fromMe: false, _serialized: 'false_peer@c.us_EDIT1' },
+        from: 'peer@c.us',
+        to: 'me@c.us',
+        t: 1700000080,
+        ...model,
+      }),
+      newBody,
+      prevBody,
+    );
+  };
+  const editedBodies = (onMessageEdited: jest.Mock): string[] =>
+    (onMessageEdited.mock.calls as Array<[EditedMessage]>).map(([edit]) => edit.body);
+  const THUMB = '/9j/4AAQSkZJRgABAQAAAQABAAD';
 
   it('emits onMessageEdited with the new body and mapped fields', () => {
     const { onMessageEdited, client } = wireEditHandler();
@@ -3219,18 +5084,16 @@ describe('WhatsAppWebJsAdapter message_edit', () => {
     try {
       client.emit(
         'message_edit',
-        {
-          id: { _serialized: 'MSG_EDIT_1' },
+        new WwebjsMessage(client, {
+          id: { id: 'MSG_EDIT_1', remote: 'peer@c.us', fromMe: false, _serialized: 'MSG_EDIT_1' },
           from: 'peer@c.us',
           to: 'me@c.us',
           author: 'peer@c.us',
-          body: 'Old text',
+          body: 'Edited new text',
           type: 'chat',
-          fromMe: false,
-          hasMedia: false,
-          mentionedIds: ['mentioned@c.us'],
-          timestamp: 1700000080,
-        },
+          mentionedJidList: ['mentioned@c.us'],
+          t: 1700000080,
+        }),
         'Edited new text',
         'Old text',
       );
@@ -3256,6 +5119,56 @@ describe('WhatsAppWebJsAdapter message_edit', () => {
       timestamp: 1700000089,
     });
   });
+
+  it('emits the new caption of a media message whose caption changed', () => {
+    const { onMessageEdited, client } = wireEditHandler();
+    changed(
+      client,
+      { type: 'image', body: THUMB, caption: 'new caption', directPath: '/v/t62/1', mimetype: 'image/jpeg' },
+      'new caption',
+      'old caption',
+    );
+
+    expect(editedBodies(onMessageEdited)).toEqual(['new caption']);
+    const [[edit]] = onMessageEdited.mock.calls as Array<[EditedMessage]>;
+    expect(edit).toEqual(expect.objectContaining({ type: 'image', hasMedia: true }));
+  });
+
+  it.each([
+    ['the thumbnail of a captioned image', { type: 'image', caption: 'cap', directPath: '/v/t62/1' }],
+    [
+      'the thumbnail of a forwarded video',
+      { type: 'video', caption: 'cap', directPath: '/v/t62/2', isForwarded: true },
+    ],
+    ['the thumbnail of an image without a caption', { type: 'image', directPath: '/v/t62/3' }],
+  ])('emits nothing when only %s changed', (_what, model) => {
+    const { onMessageEdited, client } = wireEditHandler();
+    changed(client, { ...model, body: `${THUMB}new` }, `${THUMB}new`, `${THUMB}old`);
+
+    expect(onMessageEdited).not.toHaveBeenCalled();
+  });
+
+  it('emits nothing for a changed location preview, which no user edits', () => {
+    const { onMessageEdited, client } = wireEditHandler();
+    changed(client, { type: 'location', body: `${THUMB}new`, lat: 1, lng: 2 }, `${THUMB}new`, `${THUMB}old`);
+
+    expect(onMessageEdited).not.toHaveBeenCalled();
+  });
+
+  it('emits nothing for a changed caption attribute of a text message, which shows its body', () => {
+    const { onMessageEdited, client } = wireEditHandler();
+    changed(client, { type: 'chat', body: 'hello', caption: 'stray' }, 'stray', undefined);
+
+    expect(onMessageEdited).not.toHaveBeenCalled();
+  });
+
+  it('emits nothing for a media message WhatsApp Web holds no file for, whose body attribute is its thumbnail', () => {
+    const { onMessageEdited, client } = wireEditHandler();
+    changed(client, { type: 'image', body: `${THUMB}new`, caption: 'cap' }, `${THUMB}new`, `${THUMB}old`);
+    changed(client, { type: 'image', body: THUMB, caption: 'new caption' }, 'new caption', 'cap');
+
+    expect(onMessageEdited).not.toHaveBeenCalled();
+  });
 });
 
 describe('WhatsAppWebJsAdapter group notifications (group_join / group_leave / group_update)', () => {
@@ -3273,7 +5186,7 @@ describe('WhatsAppWebJsAdapter group notifications (group_join / group_leave / g
     (adapter as unknown as { client: unknown }).client = client;
     const onGroupEvent = jest.fn();
     (adapter as unknown as { callbacks: unknown }).callbacks = { onGroupEvent };
-    (adapter as unknown as { setupEventHandlers: () => void }).setupEventHandlers();
+    (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.setupEventHandlers();
     return { onGroupEvent, client };
   };
 
@@ -3333,7 +5246,7 @@ describe('WhatsAppWebJsAdapter group notifications (group_join / group_leave / g
   it('maps group_membership_request to a join_request GroupEvent, with the author as the requester', () => {
     const { onGroupEvent, client } = wireGroupHandler();
 
-    // Upstream documents chatId/author/timestamp for this event (Client.js:633-641); a
+    // Upstream documents chatId/author/timestamp for this event (the `group_membership_request` event of Client.js); a
     // self-request carries no recipients, so the author IS the user asking to join.
     client.emit('group_membership_request', {
       id: { _serialized: 'NOTIF_REQ' },
@@ -3575,7 +5488,7 @@ describe('WhatsAppWebJsAdapter call event + rejectCall', () => {
     (adapter as unknown as { client: unknown }).client = client;
     const onCall = jest.fn();
     (adapter as unknown as { callbacks: unknown }).callbacks = { onCall };
-    (adapter as unknown as { setupEventHandlers: () => void }).setupEventHandlers();
+    (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.setupEventHandlers();
     return { adapter, onCall, client };
   };
 
@@ -3644,59 +5557,51 @@ describe('WhatsAppWebJsAdapter call event + rejectCall', () => {
     expect(onCall).toHaveBeenCalledTimes(2);
   });
 
-  it('a deduplicated repeat does not evict the live call', async () => {
-    const { adapter, client } = wireCallHandler();
-    const call = liveCall();
-
-    client.emit('call', call);
-    client.emit('call', call);
-
-    await expect(adapter.rejectCall('CALL1')).resolves.toBeUndefined();
-    expect(call.reject).toHaveBeenCalledTimes(1);
-  });
-
   // Discriminating on the REFRESH specifically: the second signal lands 90s in, so the entry is
   // only expired at 150s if its expiry was never extended. LIVE_CALL_TTL_MS is 120s.
-  it('a repeat extends the rejectable window from the latest signal, not the first', async () => {
+  it('a repeat keeps the call cached from the latest signal, so it is not announced again', () => {
     jest.useFakeTimers();
     try {
-      const { adapter, client } = wireCallHandler();
-      const call = liveCall();
+      const { onCall, client } = wireCallHandler();
 
-      client.emit('call', call);
+      client.emit('call', liveCall());
       jest.advanceTimersByTime(90_000);
-      client.emit('call', call);
+      client.emit('call', liveCall());
       jest.advanceTimersByTime(60_000); // 150s after the first signal, 60s after the second
+      client.emit('call', liveCall());
 
-      await expect(adapter.rejectCall('CALL1')).resolves.toBeUndefined();
+      expect(onCall).toHaveBeenCalledTimes(1);
     } finally {
       jest.useRealTimers();
     }
   });
 
-  it('a call still expires when no repeat arrives', async () => {
+  it('announces the same call id again once its entry expired with no repeat', () => {
     jest.useFakeTimers();
     try {
-      const { adapter, client } = wireCallHandler();
+      const { onCall, client } = wireCallHandler();
 
       client.emit('call', liveCall());
       jest.advanceTimersByTime(150_000);
+      client.emit('call', liveCall());
 
-      await expect(adapter.rejectCall('CALL1')).rejects.toBeInstanceOf(CallNotFoundError);
+      expect(onCall).toHaveBeenCalledTimes(2);
     } finally {
       jest.useRealTimers();
     }
   });
 
   it.each([{ id: '' }, { id: undefined }, { from: '' }, { from: undefined }, null])(
-    'drops a malformed call (%o) — nothing emitted, nothing cached',
-    async malformed => {
-      const { adapter, onCall, client } = wireCallHandler();
+    'drops a malformed call (%o): nothing emitted, nothing cached',
+    malformed => {
+      const { onCall, client } = wireCallHandler();
 
       client.emit('call', malformed === null ? null : liveCall(malformed as Record<string, unknown>));
-
       expect(onCall).not.toHaveBeenCalled();
-      await expect(adapter.rejectCall('CALL1')).rejects.toBeInstanceOf(CallNotFoundError);
+
+      // Nothing cached: a well-formed call with the same id is still announced.
+      client.emit('call', liveCall());
+      expect(onCall).toHaveBeenCalledTimes(1);
     },
   );
 
@@ -3709,44 +5614,29 @@ describe('WhatsAppWebJsAdapter call event + rejectCall', () => {
     expect(onCall).not.toHaveBeenCalled();
   });
 
-  it('rejectCall rejects the cached live call and evicts it (second reject -> not found)', async () => {
+  // A whatsapp-web.js rejection resolved while the caller's phone kept ringing, so the adapter refuses,
+  // even for a ringing call, instead of reporting a rejection that did not stop the call.
+  it('rejectCall answers EngineNotSupportedError and never calls Call.reject()', async () => {
     const { adapter, client } = wireCallHandler();
     const call = liveCall();
     client.emit('call', call);
 
-    await adapter.rejectCall('CALL1');
+    const err: unknown = await adapter.rejectCall('CALL1').catch((e: unknown) => e);
 
-    expect(call.reject).toHaveBeenCalledTimes(1);
-    await expect(adapter.rejectCall('CALL1')).rejects.toBeInstanceOf(CallNotFoundError);
-  });
-
-  it('rejectCall on an unknown id throws CallNotFoundError (HTTP 404)', async () => {
-    const { adapter } = wireCallHandler();
-
-    await expect(adapter.rejectCall('NOPE')).rejects.toBeInstanceOf(CallNotFoundError);
-  });
-
-  it('rejectCall on an expired entry throws CallNotFoundError without touching the call', async () => {
-    const { adapter, client } = wireCallHandler();
-    const call = liveCall();
-    client.emit('call', call);
-    // Age the cached entry past the TTL (calls ring ~a minute; the handle dies with the call).
-    const cache = (adapter as unknown as { liveCalls: Map<string, { expiresAt: number }> }).liveCalls;
-    cache.get('CALL1')!.expiresAt = Date.now() - 1;
-
-    await expect(adapter.rejectCall('CALL1')).rejects.toBeInstanceOf(CallNotFoundError);
+    expect(err).toBeInstanceOf(EngineNotSupportedError);
+    expect((err as EngineNotSupportedError).getStatus()).toBe(501);
     expect(call.reject).not.toHaveBeenCalled();
   });
 
-  it('teardown clears the live-call cache (reject after disconnect -> not found)', async () => {
+  it('teardown clears the ringing call cache', async () => {
     const { adapter, client } = wireCallHandler();
-    const call = liveCall();
-    client.emit('call', call);
+    client.emit('call', liveCall());
+    const cache = (adapter as unknown as { calls: WwebjsCalls }).calls.liveCalls;
+    expect(cache.has('CALL1')).toBe(true);
 
     await adapter.disconnect();
 
-    await expect(adapter.rejectCall('CALL1')).rejects.toBeInstanceOf(CallNotFoundError);
-    expect(call.reject).not.toHaveBeenCalled();
+    expect(cache.size).toBe(0);
   });
 
   it('logs and drops a malformed call instead of throwing into the client emitter', () => {
@@ -3805,13 +5695,13 @@ describe('outbound voice note (PTT)', () => {
 
   it('sendAudioMessage with ptt passes sendAudioAsVoice:true', async () => {
     const sendMessage = jest.fn().mockResolvedValue(sentMessage);
-    await ready({ sendMessage }).sendAudioMessage('628@c.us', {
+    await ready({ sendMessage }).sendAudioMessage('628123456789@c.us', {
       mimetype: 'audio/ogg; codecs=opus',
       data: Buffer.from([1]).toString('base64'),
       ptt: true,
     });
     expect(sendMessage).toHaveBeenCalledWith(
-      '628@c.us',
+      '628123456789@c.us',
       expect.anything(),
       expect.objectContaining({ sendAudioAsVoice: true }),
     );
@@ -3819,12 +5709,12 @@ describe('outbound voice note (PTT)', () => {
 
   it('sendAudioMessage without ptt passes no sendAudioAsVoice option', async () => {
     const sendMessage = jest.fn().mockResolvedValue(sentMessage);
-    await ready({ sendMessage }).sendAudioMessage('628@c.us', {
+    await ready({ sendMessage }).sendAudioMessage('628123456789@c.us', {
       mimetype: 'audio/mpeg',
       data: Buffer.from([1]).toString('base64'),
     });
     expect(sendMessage).toHaveBeenCalledWith(
-      '628@c.us',
+      '628123456789@c.us',
       expect.anything(),
       expect.not.objectContaining({ sendAudioAsVoice: true }),
     );
@@ -3845,13 +5735,13 @@ describe('outbound document mode (#989)', () => {
   // bubble, so the flag — not the mimetype — has to decide that this is a document.
   it('sendDocumentMessage forces sendMediaAsDocument even for an image mimetype', async () => {
     const sendMessage = jest.fn().mockResolvedValue(sentMessage);
-    await ready({ sendMessage }).sendDocumentMessage('628@c.us', {
+    await ready({ sendMessage }).sendDocumentMessage('628123456789@c.us', {
       mimetype: 'image/png',
       data: bytes,
       filename: 'chart.png',
     });
     expect(sendMessage).toHaveBeenCalledWith(
-      '628@c.us',
+      '628123456789@c.us',
       expect.objectContaining({ mimetype: 'image/png', filename: 'chart.png' }),
       expect.objectContaining({ sendMediaAsDocument: true }),
     );
@@ -3875,9 +5765,9 @@ describe('outbound document mode (#989)', () => {
 
   it('defaults a nameless document to "file" (WA Web would otherwise label it "undefined")', async () => {
     const sendMessage = jest.fn().mockResolvedValue(sentMessage);
-    await ready({ sendMessage }).sendDocumentMessage('628@c.us', { mimetype: 'application/pdf', data: bytes });
+    await ready({ sendMessage }).sendDocumentMessage('628123456789@c.us', { mimetype: 'application/pdf', data: bytes });
     expect(sendMessage).toHaveBeenCalledWith(
-      '628@c.us',
+      '628123456789@c.us',
       expect.objectContaining({ filename: 'file' }),
       expect.objectContaining({ sendMediaAsDocument: true }),
     );
@@ -3885,8 +5775,8 @@ describe('outbound document mode (#989)', () => {
 
   it('leaves the other media senders off the document path', async () => {
     const sendMessage = jest.fn().mockResolvedValue(sentMessage);
-    await ready({ sendMessage }).sendImageMessage('628@c.us', { mimetype: 'image/png', data: bytes });
-    expect(sendMessage).toHaveBeenCalledWith('628@c.us', expect.anything(), { caption: undefined });
+    await ready({ sendMessage }).sendImageMessage('628123456789@c.us', { mimetype: 'image/png', data: bytes });
+    expect(sendMessage).toHaveBeenCalledWith('628123456789@c.us', expect.anything(), { caption: undefined });
   });
 
   // A URL fetch can only describe the bytes from the response — content-type and the URL basename —
@@ -3924,14 +5814,14 @@ describe('outbound document mode (#989)', () => {
       (undiciFetch as jest.Mock).mockResolvedValue(remoteResponse({ 'content-type': 'image/jpeg' }));
       const sendMessage = jest.fn().mockResolvedValue(sentMessage);
 
-      await ready({ sendMessage }).sendDocumentMessage('628@c.us', {
+      await ready({ sendMessage }).sendDocumentMessage('628123456789@c.us', {
         mimetype: 'application/pdf',
         filename: 'report.pdf',
         data: 'https://files.example.com/generated',
       });
 
       expect(sendMessage).toHaveBeenCalledWith(
-        '628@c.us',
+        '628123456789@c.us',
         expect.objectContaining({ mimetype: 'application/pdf', filename: 'report.pdf' }),
         expect.objectContaining({ sendMediaAsDocument: true }),
       );
@@ -3971,13 +5861,13 @@ describe('outbound document mode (#989)', () => {
       (undiciFetch as jest.Mock).mockResolvedValue(remoteResponse({ 'content-type': 'image/png' }));
       const sendMessage = jest.fn().mockResolvedValue(sentMessage);
 
-      await ready({ sendMessage }).sendStickerMessage('628@c.us', {
+      await ready({ sendMessage }).sendStickerMessage('628123456789@c.us', {
         mimetype: 'image/webp',
         data: 'https://files.example.com/not-really-a-webp',
       });
 
       expect(sendMessage).toHaveBeenCalledWith(
-        '628@c.us',
+        '628123456789@c.us',
         expect.objectContaining({ mimetype: 'image/png' }),
         expect.objectContaining({ sendMediaAsSticker: true }),
       );
@@ -3990,13 +5880,13 @@ describe('outbound document mode (#989)', () => {
       (undiciFetch as jest.Mock).mockResolvedValue(remoteResponse({ 'content-type': 'image/jpeg' }));
       const sendMessage = jest.fn().mockResolvedValue(sentMessage);
 
-      await ready({ sendMessage }).sendStickerMessage('628@c.us', {
+      await ready({ sendMessage }).sendStickerMessage('628123456789@c.us', {
         mimetype: 'image/png',
         data: 'https://files.example.com/actually-a-jpeg',
       });
 
       expect(sendMessage).toHaveBeenCalledWith(
-        '628@c.us',
+        '628123456789@c.us',
         expect.objectContaining({ mimetype: 'image/jpeg' }),
         expect.objectContaining({ sendMediaAsSticker: true }),
       );
@@ -4021,10 +5911,15 @@ describe('outbound document mode (#989)', () => {
         'Image/PNG',
         'image/png',
       ],
-      ['declared video type for a sticker survives a missing Content-Type', '', 'video/mp4', 'video/mp4'],
       [
         'declared image type for a sticker survives a parameterised octet-stream',
         'application/octet-stream; charset=binary',
+        'image/png',
+        'image/png',
+      ],
+      [
+        'declared image type for a sticker survives binary/octet-stream',
+        'binary/octet-stream',
         'image/png',
         'image/png',
       ],
@@ -4032,16 +5927,40 @@ describe('outbound document mode (#989)', () => {
       (undiciFetch as jest.Mock).mockResolvedValue(remoteResponse({ 'content-type': fetchedContentType }));
       const sendMessage = jest.fn().mockResolvedValue(sentMessage);
 
-      await ready({ sendMessage }).sendStickerMessage('628@c.us', {
+      await ready({ sendMessage }).sendStickerMessage('628123456789@c.us', {
         mimetype: declaredMimetype,
         data: 'https://files.example.com/sticker-source',
       });
 
       expect(sendMessage).toHaveBeenCalledWith(
-        '628@c.us',
+        '628123456789@c.us',
         expect.objectContaining({ mimetype: expectedMimetype }),
         expect.objectContaining({ sendMediaAsSticker: true }),
       );
+    });
+
+    it('declared video type for a sticker survives a missing Content-Type and converts to webp before send', async () => {
+      (undiciFetch as jest.Mock).mockResolvedValue(remoteResponse({ 'content-type': '' }));
+      const convertSpy = jest
+        .spyOn(ffmpegModule, 'convertVideoToWebpSticker')
+        .mockResolvedValue(Buffer.from('RIFF\x00\x00\x00\x00WEBP'));
+      const sendMessage = jest.fn().mockResolvedValue(sentMessage);
+
+      try {
+        await ready({ sendMessage }).sendStickerMessage('628123456789@c.us', {
+          mimetype: 'video/mp4',
+          data: 'https://files.example.com/sticker-source',
+        });
+
+        expect(convertSpy).toHaveBeenCalledTimes(1);
+        expect(sendMessage).toHaveBeenCalledWith(
+          '628123456789@c.us',
+          expect.objectContaining({ mimetype: 'image/webp' }),
+          expect.objectContaining({ sendMediaAsSticker: true }),
+        );
+      } finally {
+        convertSpy.mockRestore();
+      }
     });
 
     // The fallback is narrow: a generic fetched MIME plus a non-convertible declared type (e.g. the
@@ -4054,17 +5973,14 @@ describe('outbound document mode (#989)', () => {
       (undiciFetch as jest.Mock).mockResolvedValue(remoteResponse({ 'content-type': 'application/octet-stream' }));
       const sendMessage = jest.fn().mockResolvedValue(sentMessage);
 
-      await ready({ sendMessage }).sendStickerMessage('628@c.us', {
-        mimetype: declaredMimetype,
-        data: 'https://files.example.com/sticker-source',
-      });
-
-      // The placeholder sticks — exactly what the DTO would have produced before this change.
-      expect(sendMessage).toHaveBeenCalledWith(
-        '628@c.us',
-        expect.objectContaining({ mimetype: 'application/octet-stream' }),
-        expect.objectContaining({ sendMediaAsSticker: true }),
-      );
+      // The placeholder sticks, and whatsapp-web.js cannot convert it, so the send is refused before it.
+      await expect(
+        ready({ sendMessage }).sendStickerMessage('628123456789@c.us', {
+          mimetype: declaredMimetype,
+          data: 'https://files.example.com/sticker-source',
+        }),
+      ).rejects.toThrow("Received 'application/octet-stream'");
+      expect(sendMessage).not.toHaveBeenCalled();
     });
 
     // The document/image normal path (trustDeclaredType is undefined, not false) is unchanged by the
@@ -4073,17 +5989,41 @@ describe('outbound document mode (#989)', () => {
       (undiciFetch as jest.Mock).mockResolvedValue(remoteResponse({ 'content-type': 'application/octet-stream' }));
       const sendMessage = jest.fn().mockResolvedValue(sentMessage);
 
-      await ready({ sendMessage }).sendDocumentMessage('628@c.us', {
+      await ready({ sendMessage }).sendDocumentMessage('628123456789@c.us', {
         mimetype: 'application/pdf',
         filename: 'report.pdf',
         data: 'https://files.example.com/report',
       });
 
       expect(sendMessage).toHaveBeenCalledWith(
-        '628@c.us',
+        '628123456789@c.us',
         expect.objectContaining({ mimetype: 'application/pdf', filename: 'report.pdf' }),
         expect.objectContaining({ sendMediaAsDocument: true }),
       );
+    });
+
+    // The browser's own requests ride Chromium's --proxy-server; this fetch is made by the gateway,
+    // so the adapter has to hand it the session proxy or it leaves from the gateway's address (#1626).
+    it('fetches a media URL through the session proxy on a proxied session', async () => {
+      const load = jest
+        .spyOn(loadRemoteMediaModule, 'loadRemoteMediaBuffer')
+        .mockResolvedValue({ data: Buffer.from([1]), mimetype: 'image/png' });
+      const adapter = new WhatsAppWebJsAdapter({
+        sessionId: 's',
+        sessionDataPath: './data/sessions',
+        puppeteer: {},
+        proxy: { url: 'socks5://proxy.invalid:1080', type: 'socks5' },
+      });
+      (adapter as unknown as { status: EngineStatus }).status = EngineStatus.READY;
+      (adapter as unknown as { client: unknown }).client = { sendMessage: jest.fn().mockResolvedValue(sentMessage) };
+
+      await adapter.sendImageMessage('628123456789@c.us', {
+        mimetype: 'image/png',
+        data: 'https://files.example.com/photo.jpg',
+      });
+
+      expect(load).toHaveBeenCalledWith('https://files.example.com/photo.jpg', 'socks5://proxy.invalid:1080');
+      load.mockRestore();
     });
 
     // The DTO fills this in when the client said nothing, so it is a placeholder rather than a claim
@@ -4092,15 +6032,99 @@ describe('outbound document mode (#989)', () => {
       (undiciFetch as jest.Mock).mockResolvedValue(remoteResponse({ 'content-type': 'image/jpeg' }));
       const sendMessage = jest.fn().mockResolvedValue(sentMessage);
 
-      await ready({ sendMessage }).sendImageMessage('628@c.us', {
+      await ready({ sendMessage }).sendImageMessage('628123456789@c.us', {
         mimetype: 'application/octet-stream',
         data: 'https://files.example.com/photo.jpg',
       });
 
       expect(sendMessage).toHaveBeenCalledWith(
-        '628@c.us',
+        '628123456789@c.us',
         expect.objectContaining({ mimetype: 'image/jpeg' }),
         expect.anything(),
+      );
+    });
+
+    // WA Web classifies an attachment from its mimetype, so a photo whose host says nothing useful
+    // (no Content-Type, or the S3 default for an object uploaded without one) would reach the
+    // recipient as a document. The route already says what kind of media it is.
+    it.each<[string, 'sendImageMessage' | 'sendVideoMessage' | 'sendAudioMessage', string, string]>([
+      ['an image with application/octet-stream', 'sendImageMessage', 'application/octet-stream', 'image/jpeg'],
+      ['an image with no Content-Type', 'sendImageMessage', '', 'image/jpeg'],
+      ['a video with binary/octet-stream', 'sendVideoMessage', 'binary/octet-stream', 'video/mp4'],
+      [
+        'an audio with a mixed-case, parameterised octet-stream',
+        'sendAudioMessage',
+        'Application/Octet-Stream; x=1',
+        'audio/mpeg',
+      ],
+    ])('falls back to the kind default for %s and no declared type', async (_name, send, fetched, expected) => {
+      (undiciFetch as jest.Mock).mockResolvedValue(remoteResponse({ 'content-type': fetched }));
+      const sendMessage = jest.fn().mockResolvedValue(sentMessage);
+
+      await ready({ sendMessage })[send]('628123456789@c.us', {
+        mimetype: 'application/octet-stream',
+        data: 'https://files.example.com/media',
+      });
+
+      expect(sendMessage).toHaveBeenCalledWith(
+        '628123456789@c.us',
+        expect.objectContaining({ mimetype: expected }),
+        expect.anything(),
+      );
+    });
+
+    it('keeps a specific fetched type on the video path', async () => {
+      (undiciFetch as jest.Mock).mockResolvedValue(remoteResponse({ 'content-type': 'video/webm' }));
+      const sendMessage = jest.fn().mockResolvedValue(sentMessage);
+
+      await ready({ sendMessage }).sendVideoMessage('628123456789@c.us', {
+        mimetype: 'application/octet-stream',
+        data: 'https://files.example.com/clip',
+      });
+
+      expect(sendMessage).toHaveBeenCalledWith(
+        '628123456789@c.us',
+        expect.objectContaining({ mimetype: 'video/webm' }),
+        expect.anything(),
+      );
+    });
+
+    // Status media takes the same route default: a URL posted without a declared type keeps a specific
+    // fetched type, and a generic one would otherwise reach WA Web and turn a photo into a document.
+    it.each<['postImageStatus' | 'postVideoStatus' | 'postVoiceStatus', string, string]>([
+      ['postImageStatus', 'image/png', 'image/png'],
+      ['postImageStatus', 'application/octet-stream', 'image/jpeg'],
+      ['postVideoStatus', '', 'video/mp4'],
+      ['postVoiceStatus', 'binary/octet-stream', 'audio/ogg; codecs=opus'],
+    ])('%s from a URL served as %j goes out as %s', async (post, fetched, expected) => {
+      (undiciFetch as jest.Mock).mockResolvedValue(remoteResponse({ 'content-type': fetched }));
+      const sendMessage = jest.fn().mockResolvedValue(sentMessage);
+
+      await ready({ sendMessage })[post](
+        { mimetype: 'application/octet-stream', data: 'https://files.example.com/status' },
+        {},
+      );
+
+      expect(sendMessage).toHaveBeenCalledWith(
+        'status@broadcast',
+        expect.objectContaining({ mimetype: expected }),
+        expect.anything(),
+      );
+    });
+
+    it('leaves a document with a generic fetched type as it is', async () => {
+      (undiciFetch as jest.Mock).mockResolvedValue(remoteResponse({ 'content-type': 'binary/octet-stream' }));
+      const sendMessage = jest.fn().mockResolvedValue(sentMessage);
+
+      await ready({ sendMessage }).sendDocumentMessage('628123456789@c.us', {
+        mimetype: 'application/octet-stream',
+        data: 'https://files.example.com/blob',
+      });
+
+      expect(sendMessage).toHaveBeenCalledWith(
+        '628123456789@c.us',
+        expect.objectContaining({ mimetype: 'binary/octet-stream' }),
+        expect.objectContaining({ sendMediaAsDocument: true }),
       );
     });
   });
@@ -4119,7 +6143,7 @@ describe('LID resolution for individual sends (#573 — WhatsApp @c.us → @lid 
     const getNumberId = jest.fn().mockResolvedValue({ _serialized: '159442138038327@lid' });
     const sendMessage = jest.fn().mockResolvedValue(sentMessage);
     await ready({ getNumberId, sendMessage }).sendTextMessage('529934031058@c.us', 'hi');
-    expect(getNumberId).toHaveBeenCalledWith('529934031058@c.us');
+    expect(getNumberId).toHaveBeenCalledWith('529934031058');
     expect(sendMessage).toHaveBeenCalledWith('159442138038327@lid', 'hi');
   });
 
@@ -4134,15 +6158,15 @@ describe('LID resolution for individual sends (#573 — WhatsApp @c.us → @lid 
   it('falls back to the original id when getNumberId returns null (unregistered/unmigrated)', async () => {
     const getNumberId = jest.fn().mockResolvedValue(null);
     const sendMessage = jest.fn().mockResolvedValue(sentMessage);
-    await ready({ getNumberId, sendMessage }).sendTextMessage('628@c.us', 'hi');
-    expect(sendMessage).toHaveBeenCalledWith('628@c.us', 'hi');
+    await ready({ getNumberId, sendMessage }).sendTextMessage('628123456789@c.us', 'hi');
+    expect(sendMessage).toHaveBeenCalledWith('628123456789@c.us', 'hi');
   });
 
   it('never blocks the send when resolution throws (best-effort)', async () => {
     const getNumberId = jest.fn().mockRejectedValue(new Error('network'));
     const sendMessage = jest.fn().mockResolvedValue(sentMessage);
-    await ready({ getNumberId, sendMessage }).sendTextMessage('628@c.us', 'hi');
-    expect(sendMessage).toHaveBeenCalledWith('628@c.us', 'hi');
+    await ready({ getNumberId, sendMessage }).sendTextMessage('628123456789@c.us', 'hi');
+    expect(sendMessage).toHaveBeenCalledWith('628123456789@c.us', 'hi');
   });
 
   it('resolves the recipient on media sends too (sendImageMessage)', async () => {
@@ -4185,24 +6209,24 @@ describe('LID resolution for individual sends (#573 — WhatsApp @c.us → @lid 
     const getNumberId = jest.fn().mockResolvedValue(null);
     const sendMessage = jest.fn().mockResolvedValue(sentMessage);
     const adapter = ready({ getNumberId, sendMessage });
-    await adapter.sendTextMessage('628@c.us', 'a');
-    await adapter.sendTextMessage('628@c.us', 'b');
+    await adapter.sendTextMessage('628123456789@c.us', 'a');
+    await adapter.sendTextMessage('628123456789@c.us', 'b');
     expect(getNumberId).toHaveBeenCalledTimes(2);
-    expect(sendMessage).toHaveBeenNthCalledWith(1, '628@c.us', 'a');
-    expect(sendMessage).toHaveBeenNthCalledWith(2, '628@c.us', 'b');
+    expect(sendMessage).toHaveBeenNthCalledWith(1, '628123456789@c.us', 'a');
+    expect(sendMessage).toHaveBeenNthCalledWith(2, '628123456789@c.us', 'b');
   });
 
   it('caches a confirmed non-migrated @c.us so repeat sends do not re-probe getNumberId (#580 perf)', async () => {
     // getNumberId confirms the contact is not migrated (echoes the @c.us). That is a stable fact,
     // so it must be cached — otherwise every ordinary send re-runs the rate-limited existence probe.
-    const getNumberId = jest.fn().mockResolvedValue({ _serialized: '628@c.us' });
+    const getNumberId = jest.fn().mockResolvedValue({ _serialized: '628123456789@c.us' });
     const sendMessage = jest.fn().mockResolvedValue(sentMessage);
     const adapter = ready({ getNumberId, sendMessage });
-    await adapter.sendTextMessage('628@c.us', 'a');
-    await adapter.sendTextMessage('628@c.us', 'b');
+    await adapter.sendTextMessage('628123456789@c.us', 'a');
+    await adapter.sendTextMessage('628123456789@c.us', 'b');
     expect(getNumberId).toHaveBeenCalledTimes(1);
-    expect(sendMessage).toHaveBeenNthCalledWith(1, '628@c.us', 'a');
-    expect(sendMessage).toHaveBeenNthCalledWith(2, '628@c.us', 'b');
+    expect(sendMessage).toHaveBeenNthCalledWith(1, '628123456789@c.us', 'a');
+    expect(sendMessage).toHaveBeenNthCalledWith(2, '628123456789@c.us', 'b');
   });
 
   it('re-resolves and retries once when a send fails with "No LID for user" (contact migrated mid-session)', async () => {
@@ -4210,15 +6234,15 @@ describe('LID resolution for individual sends (#573 — WhatsApp @c.us → @lid 
     // send fails with `No LID for user`. The adapter evicts, re-resolves to the new @lid, and retries.
     const getNumberId = jest
       .fn()
-      .mockResolvedValueOnce({ _serialized: '628@c.us' })
+      .mockResolvedValueOnce({ _serialized: '628123456789@c.us' })
       .mockResolvedValueOnce({ _serialized: '999@lid' });
     const sendMessage = jest
       .fn()
       .mockRejectedValueOnce(new Error('No LID for user'))
       .mockResolvedValueOnce(sentMessage);
     const adapter = ready({ getNumberId, sendMessage });
-    const res = await adapter.sendTextMessage('628@c.us', 'x');
-    expect(sendMessage).toHaveBeenNthCalledWith(1, '628@c.us', 'x');
+    const res = await adapter.sendTextMessage('628123456789@c.us', 'x');
+    expect(sendMessage).toHaveBeenNthCalledWith(1, '628123456789@c.us', 'x');
     expect(sendMessage).toHaveBeenNthCalledWith(2, '999@lid', 'x');
     expect(getNumberId).toHaveBeenCalledTimes(2);
     expect(res.id).toBe('OUT1');
@@ -4231,21 +6255,21 @@ describe('LID resolution for individual sends (#573 — WhatsApp @c.us → @lid 
     const getNumberId = jest.fn().mockResolvedValue(null); // unresolvable → fallback stays @c.us
     const sendMessage = jest.fn().mockRejectedValue(new Error('No LID for user'));
     const adapter = ready({ getNumberId, sendMessage });
-    await expect(adapter.sendTextMessage('628@c.us', 'x')).rejects.toBeInstanceOf(RecipientUnreachableError);
-    await expect(adapter.sendTextMessage('628@c.us', 'x')).rejects.toMatchObject({ status: 400 });
+    await expect(adapter.sendTextMessage('628123456789@c.us', 'x')).rejects.toBeInstanceOf(RecipientUnreachableError);
+    await expect(adapter.sendTextMessage('628123456789@c.us', 'x')).rejects.toMatchObject({ status: 400 });
     // The raw engine wording must not reach the caller — it named neither the recipient nor the cause.
-    await expect(adapter.sendTextMessage('628@c.us', 'x')).rejects.not.toThrow('No LID for user');
+    await expect(adapter.sendTextMessage('628123456789@c.us', 'x')).rejects.not.toThrow('No LID for user');
     expect(sendMessage).toHaveBeenCalledTimes(3); // one per attempt above, never a retry within one
   });
 
   it('reports a 400 when the RETRY against a re-resolved id is also unreachable', async () => {
     const getNumberId = jest
       .fn()
-      .mockResolvedValueOnce({ _serialized: '628@c.us' })
+      .mockResolvedValueOnce({ _serialized: '628123456789@c.us' })
       .mockResolvedValueOnce({ _serialized: '999@lid' });
     const sendMessage = jest.fn().mockRejectedValue(new Error('No LID for user'));
     const adapter = ready({ getNumberId, sendMessage });
-    await expect(adapter.sendTextMessage('628@c.us', 'x')).rejects.toBeInstanceOf(RecipientUnreachableError);
+    await expect(adapter.sendTextMessage('628123456789@c.us', 'x')).rejects.toBeInstanceOf(RecipientUnreachableError);
     expect(sendMessage).toHaveBeenCalledTimes(2); // original + the one re-resolved retry
   });
 
@@ -4253,7 +6277,7 @@ describe('LID resolution for individual sends (#573 — WhatsApp @c.us → @lid 
     const getNumberId = jest.fn().mockResolvedValue({ _serialized: '999@lid' });
     const sendMessage = jest.fn().mockRejectedValue(new Error('rate limited'));
     const adapter = ready({ getNumberId, sendMessage });
-    await expect(adapter.sendTextMessage('628@c.us', 'x')).rejects.toThrow('rate limited');
+    await expect(adapter.sendTextMessage('628123456789@c.us', 'x')).rejects.toThrow('rate limited');
     expect(sendMessage).toHaveBeenCalledTimes(1);
     expect(getNumberId).toHaveBeenCalledTimes(1);
   });
@@ -4271,36 +6295,46 @@ describe('LID resolution for individual sends (#573 — WhatsApp @c.us → @lid 
     const reply = jest.fn().mockResolvedValue(sentMessage);
     const quoted = { id: { _serialized: 'Q1' }, reply };
     const getChatById = jest.fn().mockResolvedValue({ fetchMessages: jest.fn().mockResolvedValue([quoted]) });
-    const getNumberId = jest.fn().mockResolvedValue({ _serialized: '628@c.us' });
-    await ready({ getChatById, getNumberId }).replyToMessage('628@c.us', 'Q1', 'hi');
-    expect(reply).toHaveBeenCalledWith('hi', '628@c.us');
+    const getNumberId = jest.fn().mockResolvedValue({ _serialized: '628123456789@c.us' });
+    await ready({ getChatById, getNumberId }).replyToMessage('628123456789@c.us', 'Q1', 'hi');
+    expect(reply).toHaveBeenCalledWith('hi', '628123456789@c.us');
   });
 
   it('reply passes the tag list through as send options, and omits the options bag without one', async () => {
     const reply = jest.fn().mockResolvedValue(sentMessage);
     const quoted = { id: { _serialized: 'Q1' }, reply };
     const getChatById = jest.fn().mockResolvedValue({ fetchMessages: jest.fn().mockResolvedValue([quoted]) });
-    const getNumberId = jest.fn().mockResolvedValue({ _serialized: '628@c.us' });
+    const getNumberId = jest.fn().mockResolvedValue({ _serialized: '628123456789@c.us' });
 
-    await ready({ getChatById, getNumberId }).replyToMessage('628@c.us', 'Q1', 'hi @62811', ['62811@c.us']);
-    expect(reply).toHaveBeenCalledWith('hi @62811', '628@c.us', { mentions: ['62811@c.us'] });
+    await ready({ getChatById, getNumberId }).replyToMessage('628123456789@c.us', 'Q1', 'hi @62811', ['62811@c.us']);
+    expect(reply).toHaveBeenCalledWith('hi @62811', '628123456789@c.us', { mentions: ['62811@c.us'] });
 
     // Control: an empty list must not start passing an options bag to every untagged reply.
     reply.mockClear();
-    await ready({ getChatById, getNumberId }).replyToMessage('628@c.us', 'Q1', 'hi', []);
-    expect(reply).toHaveBeenCalledWith('hi', '628@c.us');
+    await ready({ getChatById, getNumberId }).replyToMessage('628123456789@c.us', 'Q1', 'hi', []);
+    expect(reply).toHaveBeenCalledWith('hi', '628123456789@c.us');
   });
 
   it('forward routes to the resolved @lid and recovers the id from that chat (#583 R1)', async () => {
     const forward = jest.fn().mockResolvedValue(undefined);
     const srcMsg = { id: { _serialized: 'M1' }, forward };
     const srcChat = { fetchMessages: jest.fn().mockResolvedValue([srcMsg]) };
-    const destChat = { fetchMessages: jest.fn().mockResolvedValue([{ id: { _serialized: 'OUT1' }, timestamp: 123 }]) };
-    const getChatById = jest.fn().mockResolvedValueOnce(srcChat).mockResolvedValueOnce(destChat);
+    const destChat = {
+      fetchMessages: jest
+        .fn()
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ id: { _serialized: 'OUT1' }, timestamp: 123 }]),
+    };
+    const getChatById = jest.fn().mockResolvedValueOnce(srcChat).mockResolvedValue(destChat);
     const getNumberId = jest.fn().mockResolvedValue({ _serialized: '159442138038327@lid' });
-    const res = await ready({ getChatById, getNumberId }).forwardMessage('src@c.us', '529934031058@c.us', 'M1');
+    const res = await ready({ getChatById, getNumberId }).forwardMessage(
+      '6281200000013@c.us',
+      '529934031058@c.us',
+      'M1',
+    );
     expect(forward).toHaveBeenCalledWith('159442138038327@lid');
     expect(getChatById).toHaveBeenNthCalledWith(2, '159442138038327@lid');
+    expect(getChatById).toHaveBeenNthCalledWith(3, '159442138038327@lid');
     expect(res.id).toBe('OUT1');
   });
 });
@@ -4319,52 +6353,59 @@ describe('editMessage', () => {
   it('edits a message found by _serialized id and returns its (unchanged) id', async () => {
     const edit = jest.fn().mockResolvedValue({ id: { _serialized: 'M1' }, timestamp: 1700000002 });
     const adapter = ready(chatWith([{ id: { _serialized: 'M1', id: 'RAW1' }, edit }]));
-    const res = await adapter.editMessage('628@c.us', 'M1', 'new body');
+    const res = await adapter.editMessage('628123456789@c.us', 'M1', 'new body');
     expect(edit).toHaveBeenCalledWith('new body');
     expect(res).toEqual({ id: 'M1', timestamp: 1700000002 });
+  });
+
+  it('reports the chat the edited message is stored under, as the inbound mapper derives it', async () => {
+    const edit = jest.fn().mockResolvedValue({ id: { _serialized: 'M1' }, timestamp: 1700000002 });
+    const own = { id: { _serialized: 'M1', id: 'RAW1' }, fromMe: true, from: '628000@c.us', to: '99887766@lid', edit };
+    const res = await ready(chatWith([own])).editMessage('628123456789@c.us', 'M1', 'new body');
+    expect(res).toEqual({ id: 'M1', timestamp: 1700000002, engineChatId: '99887766@lid' });
   });
 
   it('edit re-applies participant tags, and sends no options bag when none were asked for', async () => {
     const edit = jest.fn().mockResolvedValue({ id: { _serialized: 'M1' }, timestamp: 1700000002 });
     const adapter = ready(chatWith([{ id: { _serialized: 'M1', id: 'RAW1' }, edit }]));
 
-    await adapter.editMessage('628@c.us', 'M1', 'new @62811', ['62811@c.us']);
+    await adapter.editMessage('628123456789@c.us', 'M1', 'new @62811', ['62811@c.us']);
     expect(edit).toHaveBeenCalledWith('new @62811', { mentions: ['62811@c.us'] });
 
     // Control: without tags the library call keeps its single-argument shape.
     edit.mockClear();
-    await adapter.editMessage('628@c.us', 'M1', 'new body', []);
+    await adapter.editMessage('628123456789@c.us', 'M1', 'new body', []);
     expect(edit).toHaveBeenCalledWith('new body');
   });
 
   it('also matches the bare id.id fallback (like deleteMessage)', async () => {
     const edit = jest.fn().mockResolvedValue({ id: { _serialized: 'true_628@c.us_RAW1' }, timestamp: 1700000002 });
     const adapter = ready(chatWith([{ id: { _serialized: 'true_628@c.us_RAW1', id: 'RAW1' }, edit }]));
-    const res = await adapter.editMessage('628@c.us', 'RAW1', 'new body');
+    const res = await adapter.editMessage('628123456789@c.us', 'RAW1', 'new body');
     expect(edit).toHaveBeenCalledWith('new body');
     expect(res.id).toBe('true_628@c.us_RAW1');
   });
 
   it('throws MessageNotFoundError when the message is outside the fetch window', async () => {
     const adapter = ready(chatWith([]));
-    await expect(adapter.editMessage('628@c.us', 'GONE', 'x')).rejects.toBeInstanceOf(MessageNotFoundError);
+    await expect(adapter.editMessage('628123456789@c.us', 'GONE', 'x')).rejects.toBeInstanceOf(MessageNotFoundError);
   });
 
   it('propagates an engine edit failure unchanged', async () => {
     const edit = jest.fn().mockRejectedValue(new Error('Evaluation failed'));
     const adapter = ready(chatWith([{ id: { _serialized: 'M1' }, edit }]));
-    await expect(adapter.editMessage('628@c.us', 'M1', 'x')).rejects.toThrow('Evaluation failed');
+    await expect(adapter.editMessage('628123456789@c.us', 'M1', 'x')).rejects.toThrow('Evaluation failed');
   });
 
   it('throws MessageNotFoundError when the chat id itself is unknown (getChatById resolves undefined)', async () => {
     const adapter = ready({ getChatById: jest.fn().mockResolvedValue(undefined) });
-    await expect(adapter.editMessage('nobody@c.us', 'M1', 'x')).rejects.toBeInstanceOf(MessageNotFoundError);
+    await expect(adapter.editMessage('6281299999999@c.us', 'M1', 'x')).rejects.toBeInstanceOf(MessageNotFoundError);
   });
 
   it('treats a null edit result as a refusal (EngineRefusedError, 403), not a phantom success', async () => {
     const edit = jest.fn().mockResolvedValue(null);
     const adapter = ready(chatWith([{ id: { _serialized: 'M1' }, edit }]));
-    const err = await adapter.editMessage('628@c.us', 'M1', 'x').catch((e: unknown) => e);
+    const err = await adapter.editMessage('628123456789@c.us', 'M1', 'x').catch((e: unknown) => e);
     expect(err).toBeInstanceOf(EngineRefusedError);
     expect((err as Error).message).toMatch(/was rejected/);
   });
@@ -4384,23 +6425,23 @@ describe('votePoll', () => {
   it('passes the option TEXTS straight through — wwjs matches by name, not id', async () => {
     const vote = jest.fn().mockResolvedValue(undefined);
     const adapter = ready(chatWith([{ id: { _serialized: 'P1' }, vote }]));
-    await adapter.votePoll('628@c.us', 'P1', ['Pizza', 'Sushi']);
+    await adapter.votePoll('628123456789@c.us', 'P1', ['Pizza', 'Sushi']);
     expect(vote).toHaveBeenCalledWith(['Pizza', 'Sushi']);
   });
 
   it('passes an empty array through to clear the vote', async () => {
     const vote = jest.fn().mockResolvedValue(undefined);
     const adapter = ready(chatWith([{ id: { _serialized: 'P1' }, vote }]));
-    await adapter.votePoll('628@c.us', 'P1', []);
+    await adapter.votePoll('628123456789@c.us', 'P1', []);
     expect(vote).toHaveBeenCalledWith([]);
   });
 
   it('maps the BARE STRING throw on a non-poll target to a 400, not an opaque 500', async () => {
-    // Message.js:1010 throws a plain string, which would otherwise escape as an unhandled
+    // Message.js throws a plain string, which would otherwise escape as an unhandled
     // non-Error and surface as a 500 for what is really a client mistake.
     const vote = jest.fn().mockRejectedValue('Invalid usage! Can only be used with a pollCreation message');
     const adapter = ready(chatWith([{ id: { _serialized: 'M1' }, vote }]));
-    const err = await adapter.votePoll('628@c.us', 'M1', ['x']).catch((e: unknown) => e);
+    const err = await adapter.votePoll('628123456789@c.us', 'M1', ['x']).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(BadRequestException);
     expect((err as Error).message).toMatch(/is not a poll/);
   });
@@ -4408,7 +6449,7 @@ describe('votePoll', () => {
   it('propagates a genuine Error unchanged rather than calling it a client mistake', async () => {
     const vote = jest.fn().mockRejectedValue(new Error('Evaluation failed'));
     const adapter = ready(chatWith([{ id: { _serialized: 'P1' }, vote }]));
-    const err = await adapter.votePoll('628@c.us', 'P1', ['x']).catch((e: unknown) => e);
+    const err = await adapter.votePoll('628123456789@c.us', 'P1', ['x']).catch((e: unknown) => e);
     // Asserting the TYPE, not the message: a wrapped error would still contain the original text,
     // so a message match alone would not notice a real engine fault being downgraded to a 400.
     expect(err).not.toBeInstanceOf(BadRequestException);
@@ -4417,7 +6458,52 @@ describe('votePoll', () => {
 
   it('404s for a poll outside the 100-message fetch window', async () => {
     const adapter = ready(chatWith([]));
-    await expect(adapter.votePoll('628@c.us', 'OLD', ['x'])).rejects.toBeInstanceOf(MessageNotFoundError);
+    await expect(adapter.votePoll('628123456789@c.us', 'OLD', ['x'])).rejects.toBeInstanceOf(MessageNotFoundError);
+  });
+
+  describe('option texts checked against the poll', () => {
+    const poll = (vote: jest.Mock) => ({
+      id: { _serialized: 'P1' },
+      pollOptions: [
+        { name: 'Pizza', localId: 0 },
+        { name: 'Sushi', localId: 1 },
+      ],
+      vote,
+    });
+
+    it('refuses options that match none of the poll texts with 400, never sending the empty vote', async () => {
+      // vote() would send an empty selection here, which clears the account's vote, while the route
+      // answered 200 (the hidden defect behind #1738).
+      const vote = jest.fn().mockResolvedValue(undefined);
+      const adapter = ready(chatWith([poll(vote)]));
+
+      const err = await adapter.votePoll('628123456789@c.us', 'P1', ['pizza', 'Burger']).catch((e: unknown) => e);
+
+      expect(err).toBeInstanceOf(BadRequestException);
+      expect((err as BadRequestException).getResponse()).toEqual(
+        expect.objectContaining({ code: 'POLL_OPTION_NOT_FOUND', validOptions: ['Pizza', 'Sushi'] }),
+      );
+      expect((err as Error).message).toMatch(/"Pizza", "Sushi"/);
+      expect(vote).not.toHaveBeenCalled();
+    });
+
+    it('still votes when at least one text matches, as before', async () => {
+      const vote = jest.fn().mockResolvedValue(undefined);
+      const adapter = ready(chatWith([poll(vote)]));
+
+      await adapter.votePoll('628123456789@c.us', 'P1', ['Pizza', 'Burger']);
+
+      expect(vote).toHaveBeenCalledWith(['Pizza', 'Burger']);
+    });
+
+    it('keeps an explicit empty array as a deliberate clear', async () => {
+      const vote = jest.fn().mockResolvedValue(undefined);
+      const adapter = ready(chatWith([poll(vote)]));
+
+      await adapter.votePoll('628123456789@c.us', 'P1', []);
+
+      expect(vote).toHaveBeenCalledWith([]);
+    });
   });
 });
 
@@ -4428,21 +6514,24 @@ describe('pinMessage / unpinMessage', () => {
     (adapter as unknown as { client: unknown }).client = client;
     return adapter;
   };
+  // A build whose pin sender still takes positional arguments, so a pin and an unpin are the library's own call (the
+  // sender that takes one options object is covered by wwebjs-message-pin-layout.spec.ts).
   const chatWith = (messages: unknown[]) => ({
     getChatById: jest.fn().mockResolvedValue({ fetchMessages: jest.fn().mockResolvedValue(messages) }),
+    pupPage: { evaluate: jest.fn().mockResolvedValue('legacy') },
   });
 
   it('pins a message found by _serialized id, passing the duration through', async () => {
     const pin = jest.fn().mockResolvedValue(true);
     const adapter = ready(chatWith([{ id: { _serialized: 'M1', id: 'RAW1' }, pin }]));
-    await adapter.pinMessage('628@c.us', 'M1', 604800);
+    await adapter.pinMessage('628123456789@c.us', 'M1', 604800);
     expect(pin).toHaveBeenCalledWith(604800);
   });
 
   it('also matches the bare id.id fallback (like deleteMessage)', async () => {
     const pin = jest.fn().mockResolvedValue(true);
     const adapter = ready(chatWith([{ id: { _serialized: 'true_628@c.us_RAW1', id: 'RAW1' }, pin }]));
-    await adapter.pinMessage('628@c.us', 'RAW1', 86400);
+    await adapter.pinMessage('628123456789@c.us', 'RAW1', 86400);
     expect(pin).toHaveBeenCalledWith(86400);
   });
 
@@ -4451,32 +6540,32 @@ describe('pinMessage / unpinMessage', () => {
     // duration WhatsApp will not accept — so a truthiness check is the ONLY signal there is.
     const pin = jest.fn().mockResolvedValue(false);
     const adapter = ready(chatWith([{ id: { _serialized: 'M1' }, pin }]));
-    const err = await adapter.pinMessage('628@c.us', 'M1', 86400).catch((e: unknown) => e);
+    const err = await adapter.pinMessage('628123456789@c.us', 'M1', 86400).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(EngineRefusedError);
     expect((err as Error).message).toMatch(/was rejected/);
   });
 
   it('throws MessageNotFoundError when the message is outside the fetch window', async () => {
     const adapter = ready(chatWith([]));
-    await expect(adapter.pinMessage('628@c.us', 'GONE', 86400)).rejects.toBeInstanceOf(MessageNotFoundError);
+    await expect(adapter.pinMessage('628123456789@c.us', 'GONE', 86400)).rejects.toBeInstanceOf(MessageNotFoundError);
   });
 
   it('throws MessageNotFoundError when the chat id itself is unknown (getChatById resolves undefined)', async () => {
     const adapter = ready({ getChatById: jest.fn().mockResolvedValue(undefined) });
-    await expect(adapter.pinMessage('nobody@c.us', 'M1', 86400)).rejects.toBeInstanceOf(MessageNotFoundError);
+    await expect(adapter.pinMessage('6281299999999@c.us', 'M1', 86400)).rejects.toBeInstanceOf(MessageNotFoundError);
   });
 
   it('unpins without passing any duration', async () => {
     const unpin = jest.fn().mockResolvedValue(true);
     const adapter = ready(chatWith([{ id: { _serialized: 'M1' }, unpin }]));
-    await adapter.unpinMessage('628@c.us', 'M1');
+    await adapter.unpinMessage('628123456789@c.us', 'M1');
     expect(unpin).toHaveBeenCalledWith();
   });
 
   it('treats a false unpin result as a refusal too', async () => {
     const unpin = jest.fn().mockResolvedValue(false);
     const adapter = ready(chatWith([{ id: { _serialized: 'M1' }, unpin }]));
-    await expect(adapter.unpinMessage('628@c.us', 'M1')).rejects.toBeInstanceOf(EngineRefusedError);
+    await expect(adapter.unpinMessage('628123456789@c.us', 'M1')).rejects.toBeInstanceOf(EngineRefusedError);
   });
 });
 
@@ -4495,7 +6584,7 @@ describe('starMessage', () => {
     const star = jest.fn().mockResolvedValue(undefined);
     const unstar = jest.fn().mockResolvedValue(undefined);
     const adapter = ready(chatWith([{ id: { _serialized: 'M1' }, star, unstar }]));
-    await adapter.starMessage('628@c.us', 'M1', true);
+    await adapter.starMessage('628123456789@c.us', 'M1', true);
     expect(star).toHaveBeenCalled();
     expect(unstar).not.toHaveBeenCalled();
   });
@@ -4504,14 +6593,14 @@ describe('starMessage', () => {
     const star = jest.fn().mockResolvedValue(undefined);
     const unstar = jest.fn().mockResolvedValue(undefined);
     const adapter = ready(chatWith([{ id: { _serialized: 'M1' }, star, unstar }]));
-    await adapter.starMessage('628@c.us', 'M1', false);
+    await adapter.starMessage('628123456789@c.us', 'M1', false);
     expect(unstar).toHaveBeenCalled();
     expect(star).not.toHaveBeenCalled();
   });
 
   it('throws MessageNotFoundError when the message is outside the fetch window', async () => {
     const adapter = ready(chatWith([]));
-    await expect(adapter.starMessage('628@c.us', 'GONE', true)).rejects.toBeInstanceOf(MessageNotFoundError);
+    await expect(adapter.starMessage('628123456789@c.us', 'GONE', true)).rejects.toBeInstanceOf(MessageNotFoundError);
   });
 });
 
@@ -4540,9 +6629,9 @@ describe('LID mapping persistence to LidMappingStore (#583 R3)', () => {
 
   it('does not persist a confirmed non-migrated (@c.us) resolution', async () => {
     const remember = jest.fn().mockResolvedValue(undefined);
-    const getNumberId = jest.fn().mockResolvedValue({ _serialized: '628@c.us' });
+    const getNumberId = jest.fn().mockResolvedValue({ _serialized: '628123456789@c.us' });
     const sendMessage = jest.fn().mockResolvedValue(sentMessage);
-    await readyWithStore({ getNumberId, sendMessage }, makeStore(remember)).sendTextMessage('628@c.us', 'hi');
+    await readyWithStore({ getNumberId, sendMessage }, makeStore(remember)).sendTextMessage('628123456789@c.us', 'hi');
     expect(remember).not.toHaveBeenCalled();
   });
 
@@ -4553,6 +6642,50 @@ describe('LID mapping persistence to LidMappingStore (#583 R3)', () => {
     await expect(
       readyWithStore({ getNumberId, sendMessage }, makeStore(remember)).sendTextMessage('529934031058@c.us', 'hi'),
     ).resolves.toBeDefined();
+  });
+
+  it.each(['resolves false', 'rejects'])(
+    'reports the pair again with the next send when the mapping write %s, without probing again',
+    async failure => {
+      const remember = jest.fn().mockResolvedValue(true);
+      if (failure === 'rejects') remember.mockRejectedValueOnce(new Error('db down'));
+      else remember.mockResolvedValueOnce(false);
+      const getNumberId = jest.fn().mockResolvedValue({ _serialized: '555000111@lid' });
+      const sendMessage = jest.fn<Promise<typeof sentMessage>, [string, ...unknown[]]>().mockResolvedValue(sentMessage);
+      const adapter = readyWithStore({ getNumberId, sendMessage }, makeStore(remember));
+
+      await adapter.sendTextMessage('628111@c.us', 'first');
+      await adapter.sendTextMessage('628111@c.us', 'second');
+      await adapter.sendTextMessage('628111@c.us', 'third');
+
+      expect(getNumberId).toHaveBeenCalledTimes(1);
+      expect(remember).toHaveBeenCalledTimes(2);
+      expect(remember).toHaveBeenNthCalledWith(2, '555000111', '628111', 's1');
+      expect(sendMessage.mock.calls.map(call => call[0])).toEqual(['555000111@lid', '555000111@lid', '555000111@lid']);
+    },
+  );
+
+  it('does not report a newer resolution again when an older mapping write fails late', async () => {
+    let settleOlder!: (stored: boolean) => void;
+    const getNumberId = jest
+      .fn()
+      .mockResolvedValueOnce({ _serialized: '555000111@lid' })
+      .mockResolvedValueOnce({ _serialized: '555000222@lid' });
+    const remember = jest
+      .fn()
+      .mockReturnValueOnce(new Promise<boolean>(resolve => (settleOlder = resolve)))
+      .mockResolvedValue(true);
+    const sendMessage = jest.fn<Promise<typeof sentMessage>, [string, ...unknown[]]>().mockResolvedValue(sentMessage);
+    const adapter = readyWithStore({ getNumberId, sendMessage }, makeStore(remember));
+
+    await Promise.all([adapter.sendTextMessage('628111@c.us', 'a'), adapter.sendTextMessage('628111@c.us', 'b')]);
+    settleOlder(false);
+    await new Promise(resolve => setImmediate(resolve));
+    await adapter.sendTextMessage('628111@c.us', 'c');
+
+    expect(getNumberId).toHaveBeenCalledTimes(2);
+    expect(remember).toHaveBeenCalledTimes(2);
+    expect(sendMessage.mock.calls[2][0]).toBe('555000222@lid');
   });
 });
 
@@ -4635,28 +6768,32 @@ describe('WhatsAppWebJsAdapter inbound media concurrency (slot held until the re
     const makeMsg = (id: string): unknown => ({
       id: { _serialized: id },
       _data: { size: 100, mimetype: 'image/png' },
-      downloadMedia: jest.fn(() => {
-        inFlight++;
-        maxInFlight = Math.max(maxInFlight, inFlight);
-        const d = defer<{ mimetype: string; data: string }>();
-        downloads.push(d);
-        return d.promise.finally(() => {
-          inFlight--;
-        });
-      }),
+      ...onPage(
+        jest.fn(() => {
+          inFlight++;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          const d = defer<{ mimetype: string; data: string }>();
+          downloads.push(d);
+          return d.promise.finally(() => {
+            inFlight--;
+          });
+        }),
+      ),
     });
     const cap = (m: unknown): Promise<unknown> =>
       (adapter as unknown as { capInboundMediaFor: (msg: unknown) => Promise<unknown> }).capInboundMediaFor(m);
 
     const r1 = cap(makeMsg('m1')); // download1 starts synchronously (slot 1)
+    // r2 arrives later, so its own deadline (t=35) outlasts r1's (t=20) and the slot handover below.
+    await jest.advanceTimersByTimeAsync(15);
     const r2 = cap(makeMsg('m2')); // parks on the limiter; download2 must NOT start
     expect(downloads.length).toBe(1);
 
-    // Time out BOTH callers' wall-clock deadline while the real download is still pending. With the old
+    // Time out r1's wall-clock deadline while its real download is still pending. With the old
     // coupling this freed the slot and admitted download2 (inFlight 2); the fix holds the slot.
-    await jest.advanceTimersByTimeAsync(25);
+    await jest.advanceTimersByTimeAsync(10);
     expect(await r1).toEqual(expect.objectContaining({ mimetype: 'image/png', omitted: true, sizeBytes: 100 }));
-    expect(downloads.length).toBe(1); // download2 still not started — slot held by the pending real download1
+    expect(downloads.length).toBe(1); // download2 still not started: slot held by the pending real download1
     expect(maxInFlight).toBe(1);
 
     // The real download1 finally settles -> the slot transfers and download2 may now start.
@@ -4665,15 +6802,59 @@ describe('WhatsAppWebJsAdapter inbound media concurrency (slot held until the re
     expect(downloads.length).toBe(2);
     expect(maxInFlight).toBe(1);
 
-    // Settle the rest so nothing dangles.
-    await jest.advanceTimersByTimeAsync(25);
-    expect(await r2).toEqual(expect.objectContaining({ mimetype: 'image/png', omitted: true, sizeBytes: 100 }));
+    // r2 was still waiting, so it gets its media.
     downloads[1].resolve({ mimetype: 'image/png', data: Buffer.from('b').toString('base64') });
     await jest.advanceTimersByTimeAsync(0);
+    expect(await r2).toEqual(
+      expect.objectContaining({ mimetype: 'image/png', data: Buffer.from('b').toString('base64') }),
+    );
     expect(maxInFlight).toBe(1);
   });
 
-  it('propagates a rejecting download to the caller and releases the slot for the next download', async () => {
+  it('skips the download of a queued message whose caller already gave up, so a later message keeps its media', async () => {
+    process.env.INBOUND_MEDIA_CONCURRENCY = '1';
+    process.env.MEDIA_DOWNLOAD_TIMEOUT_MS = '100';
+    process.env.MEDIA_DOWNLOAD_MAX_BYTES = String(10 * 1024 * 1024);
+    process.env.MEDIA_DOWNLOAD_ENABLED = 'true';
+    jest.useFakeTimers();
+
+    const adapter = newAdapter();
+    const started: string[] = [];
+    const makeMsg = (id: string): unknown => ({
+      id: { _serialized: id },
+      _data: { size: 100, mimetype: 'image/png' },
+      ...onPage(
+        jest.fn(() => {
+          started.push(id);
+          // Every download takes 60 ms, inside the 100 ms deadline on its own.
+          return new Promise(resolve =>
+            setTimeout(() => resolve({ mimetype: 'image/png', data: Buffer.from(id).toString('base64') }), 60),
+          );
+        }),
+      ),
+    });
+    const cap = (m: unknown): Promise<{ data?: string; omitted?: boolean }> =>
+      (
+        adapter as unknown as { capInboundMediaFor: (msg: unknown) => Promise<{ data?: string; omitted?: boolean }> }
+      ).capInboundMediaFor(m);
+
+    // A burst of six: m1 downloads at t=0, m2 is admitted at t=60, and m3..m6 time out at t=100
+    // while still queued. Their downloads must never start.
+    const burst = ['m1', 'm2', 'm3', 'm4', 'm5', 'm6'].map(id => cap(makeMsg(id)));
+    await jest.advanceTimersByTimeAsync(120);
+    const results = await Promise.all(burst);
+    expect(results[0].data).toBe(Buffer.from('m1').toString('base64'));
+    expect(results.slice(1).every(r => r.omitted === true)).toBe(true);
+    expect(started).toEqual(['m1', 'm2']);
+
+    // A message arriving right after the burst is not stuck behind downloads nobody reads.
+    const fresh = cap(makeMsg('m7'));
+    await jest.advanceTimersByTimeAsync(60);
+    expect((await fresh).data).toBe(Buffer.from('m7').toString('base64'));
+    expect(started).toEqual(['m1', 'm2', 'm7']);
+  });
+
+  it('returns the omitted marker for a rejecting download and releases the slot for the next one', async () => {
     process.env.INBOUND_MEDIA_CONCURRENCY = '1';
     process.env.MEDIA_DOWNLOAD_TIMEOUT_MS = '10000'; // long: we want the reject, not the timeout
     process.env.MEDIA_DOWNLOAD_MAX_BYTES = String(10 * 1024 * 1024);
@@ -4685,21 +6866,1784 @@ describe('WhatsAppWebJsAdapter inbound media concurrency (slot held until the re
     const makeMsg = (id: string, behavior: 'reject' | 'resolve'): unknown => ({
       id: { _serialized: id },
       _data: { size: 100, mimetype: 'image/png' },
-      downloadMedia: jest.fn(() => {
-        calls.push(id);
-        return behavior === 'reject'
-          ? Promise.reject(new Error('download blew up'))
-          : Promise.resolve({ mimetype: 'image/png', data: Buffer.from('ok').toString('base64') });
-      }),
+      ...onPage(
+        jest.fn(() => {
+          calls.push(id);
+          return behavior === 'reject'
+            ? Promise.reject(new Error('download blew up'))
+            : Promise.resolve({ mimetype: 'image/png', data: Buffer.from('ok').toString('base64') });
+        }),
+      ),
     });
     const cap = (m: unknown): Promise<unknown> =>
       (adapter as unknown as { capInboundMediaFor: (msg: unknown) => Promise<unknown> }).capInboundMediaFor(m);
 
-    await expect(cap(makeMsg('bad', 'reject'))).rejects.toThrow('download blew up');
+    // A rejection is the same "no usable media" outcome as the disabled, pre-gate and timeout exits, and
+    // reports it the same way. It used to be the one download outcome with no exit of its own: the caller's
+    // race adopted it and rethrew, so every call site dropped the media field entirely.
+    await expect(cap(makeMsg('bad', 'reject'))).resolves.toEqual(
+      expect.objectContaining({ mimetype: 'image/png', omitted: true, sizeBytes: 100 }),
+    );
     // Slot must have been released despite the rejection — the next download proceeds and resolves.
     const media = (await cap(makeMsg('good', 'resolve'))) as { mimetype: string; data: string };
     expect(media.data).toBe(Buffer.from('ok').toString('base64'));
     expect(calls).toEqual(['bad', 'good']);
+  });
+
+  it('never lets a per-call override raise the cap above MEDIA_DOWNLOAD_MAX_BYTES', async () => {
+    process.env.MEDIA_DOWNLOAD_MAX_BYTES = '1000';
+    process.env.MEDIA_DOWNLOAD_ENABLED = 'true';
+
+    const adapter = newAdapter();
+    const downloadMedia = jest.fn(() => Promise.resolve({ mimetype: 'video/mp4', data: 'x'.repeat(2000) }));
+    const msg = { id: { _serialized: 'big' }, _data: { size: 1500, mimetype: 'video/mp4' }, ...onPage(downloadMedia) };
+    const cap = (m: unknown, override: number): Promise<unknown> =>
+      (adapter as unknown as { capInboundMediaFor: (msg: unknown, o: number) => Promise<unknown> }).capInboundMediaFor(
+        m,
+        override,
+      );
+
+    // The declared 1500 bytes is over the global 1000 cap, so the larger override must not admit it.
+    await expect(cap(msg, 5000)).resolves.toEqual(
+      expect.objectContaining({ mimetype: 'video/mp4', omitted: true, sizeBytes: 1500 }),
+    );
+    expect(downloadMedia).not.toHaveBeenCalled();
+  });
+
+  it('drops a downloaded payload over the per-call override when no size was declared', async () => {
+    process.env.MEDIA_DOWNLOAD_MAX_BYTES = '1000';
+    process.env.MEDIA_DOWNLOAD_ENABLED = 'true';
+
+    const adapter = newAdapter();
+    const data = Buffer.alloc(300).toString('base64');
+    const downloadMedia = jest.fn(() => Promise.resolve({ mimetype: 'image/jpeg', data }));
+    const msg = { id: { _serialized: 'undeclared' }, _data: {}, ...onPage(downloadMedia) };
+    const cap = (m: unknown, override: number): Promise<unknown> =>
+      (adapter as unknown as { capInboundMediaFor: (msg: unknown, o: number) => Promise<unknown> }).capInboundMediaFor(
+        m,
+        override,
+      );
+
+    // Nothing declared, so the pre-gate admits it; the real 300 bytes is under the global cap but over 100.
+    await expect(cap(msg, 100)).resolves.toEqual(
+      expect.objectContaining({ mimetype: 'image/jpeg', omitted: true, sizeBytes: 300 }),
+    );
+    expect(downloadMedia).toHaveBeenCalledTimes(1);
+  });
+});
+
+/**
+ * The cap on what the page actually decrypted. The pre-gate only sees the size the sender declares,
+ * so a message that understates it passes; downloadMediaInPage runs here against a stand-in `window`
+ * whose download returns more than that.
+ */
+describe('WhatsAppWebJsAdapter inbound media measured in the page', () => {
+  const g = globalThis as unknown as { window?: unknown };
+  const ENV_KEYS = ['MEDIA_DOWNLOAD_MAX_BYTES', 'MEDIA_DOWNLOAD_ENABLED'];
+  let saved: Record<string, string | undefined> = {};
+  beforeEach(() => {
+    saved = {};
+    ENV_KEYS.forEach(k => (saved[k] = process.env[k]));
+    process.env.MEDIA_DOWNLOAD_MAX_BYTES = '1000';
+    process.env.MEDIA_DOWNLOAD_ENABLED = 'true';
+    runInPage.mockClear();
+  });
+  afterEach(() => {
+    ENV_KEYS.forEach(k => {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    });
+    delete g.window;
+    jest.restoreAllMocks();
+  });
+
+  /**
+   * A page holding message `M1`, whose decrypted media is `bytes` long; returns the encoder spy. `stage` is
+   * the media stage before the download, `resolvedStage` the one the page's own resolve step leaves.
+   */
+  function pageServing(
+    bytes: number,
+    page: {
+      stage?: string;
+      resolvedStage?: string;
+      decrypt?: (opts: Record<string, unknown>) => Promise<ArrayBuffer>;
+      msg?: Record<string, unknown>;
+      getMsgMediaType?: (msg: Record<string, unknown>) => string;
+      mmsMediaTypesMissing?: boolean;
+    } = {},
+  ): jest.Mock {
+    const toBase64 = jest.fn((buffer: ArrayBuffer) => Promise.resolve(Buffer.from(buffer).toString('base64')));
+    const pageMsg = {
+      type: 'video',
+      mimetype: 'video/mp4',
+      filename: 'clip.mp4',
+      ...page.msg,
+      mediaData: {
+        mediaStage: page.stage ?? 'RESOLVED',
+        ...((page.msg?.mediaData as Record<string, unknown> | undefined) ?? {}),
+      },
+      downloadMedia:
+        (page.msg?.downloadMedia as (() => Promise<unknown>) | undefined) ??
+        (() => {
+          pageMsg.mediaData.mediaStage = page.resolvedStage ?? 'RESOLVED';
+          return Promise.resolve();
+        }),
+    };
+    const decrypt = page.decrypt ?? (() => Promise.resolve(new ArrayBuffer(bytes)));
+    g.window = {
+      require: (name: string) => {
+        if (name === 'WAWebCollections') {
+          return {
+            Msg: {
+              get: (id: string) => (id === 'M1' ? pageMsg : undefined),
+              getMessagesById: () => Promise.resolve({ messages: [] }),
+            },
+          };
+        }
+        if (name === 'WAWebMmsMediaTypes') {
+          if (page.mmsMediaTypesMissing) throw new Error('Module WAWebMmsMediaTypes not found');
+          return page.getMsgMediaType ? { getMsgMediaType: page.getMsgMediaType } : {};
+        }
+        return { downloadManager: { downloadAndMaybeDecrypt: decrypt } };
+      },
+      WWebJS: { arrayBufferToBase64Async: toBase64 },
+    };
+    return toBase64;
+  }
+
+  // The sender declares 10 bytes, well under the 1000-byte cap, so the pre-gate lets every case through.
+  const understated = (evaluate: jest.Mock) => ({
+    id: { _serialized: 'M1' },
+    _data: { size: 10, mimetype: 'video/mp4' },
+    ...onPage(evaluate),
+  });
+  const runInPage = jest.fn((fn: (arg: unknown) => Promise<unknown>, arg: unknown) => fn(arg));
+  const cap = (msg: unknown, override?: number): Promise<unknown> =>
+    (
+      new WhatsAppWebJsAdapter({
+        sessionId: 'media-2',
+        sessionDataPath: './data/sessions',
+        puppeteer: {},
+      }) as unknown as {
+        capInboundMediaFor: (m: unknown, o?: number) => Promise<unknown>;
+      }
+    ).capInboundMediaFor(msg, override);
+
+  it('drops a payload the page decrypted over the cap before encoding it, despite a small declared size', async () => {
+    const toBase64 = pageServing(5000);
+    const warn = jest.spyOn(LoggerService.prototype, 'warn').mockImplementation(() => undefined);
+
+    await expect(cap(understated(runInPage))).resolves.toEqual({
+      mimetype: 'video/mp4',
+      filename: 'clip.mp4',
+      omitted: true,
+      sizeBytes: 5000,
+    });
+    expect(toBase64).not.toHaveBeenCalled();
+    expect(runInPage).toHaveBeenCalledWith(downloadMediaInPage, {
+      msgId: 'M1',
+      maxBytes: 1000,
+      timeoutMs: expect.any(Number) as number,
+      maxResolveSteps: expect.any(Number) as number,
+    });
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(
+      'Inbound media exceeds MEDIA_DOWNLOAD_MAX_BYTES; dropped payload, kept envelope',
+      expect.objectContaining({ msgId: 'M1', sizeBytes: 5000 }),
+    );
+  });
+
+  it('checks the payload in the page against a per-call override below the global cap', async () => {
+    const toBase64 = pageServing(700);
+
+    await expect(cap(understated(runInPage), 500)).resolves.toEqual(
+      expect.objectContaining({ omitted: true, sizeBytes: 700 }),
+    );
+    expect(runInPage).toHaveBeenCalledWith(downloadMediaInPage, {
+      msgId: 'M1',
+      maxBytes: 500,
+      timeoutMs: expect.any(Number) as number,
+      maxResolveSteps: expect.any(Number) as number,
+    });
+    expect(toBase64).not.toHaveBeenCalled();
+  });
+
+  const notFound = () => Promise.reject(Object.assign(new Error('gone'), { status: 404 }));
+
+  it.each<
+    [string, { stage?: string; resolvedStage?: string; decrypt?: () => Promise<ArrayBuffer> }, Record<string, unknown>]
+  >([
+    [
+      'a page that does not offer the media yet',
+      { stage: 'REUPLOADING' },
+      { exit: 'reuploading', stageAtEntry: 'REUPLOADING' },
+    ],
+    [
+      'media the server no longer has',
+      { decrypt: notFound },
+      { exit: 'not_found', stageAtEntry: 'RESOLVED', status: 404 },
+    ],
+  ])('says why %s leaves the omitted marker', async (_case, page, context) => {
+    pageServing(3, page);
+    const warn = jest.spyOn(LoggerService.prototype, 'warn').mockImplementation(() => undefined);
+
+    await expect(cap(understated(runInPage))).resolves.toEqual(expect.objectContaining({ omitted: true }));
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(
+      'Inbound media download returned nothing; emitting the omitted marker',
+      expect.objectContaining({ msgId: 'M1', ...context, elapsedMs: expect.any(Number) as number }),
+    );
+  });
+
+  it('looks the message up by an id the WhatsApp Web build stores under $1', async () => {
+    // A bare `_serialized` read sends the page an empty id, which finds no message and comes back null.
+    pageServing(3);
+    const renamed = { ...understated(runInPage), id: { $1: 'M1' } };
+
+    await expect(cap(renamed)).resolves.toEqual({
+      mimetype: 'video/mp4',
+      filename: 'clip.mp4',
+      data: Buffer.alloc(3).toString('base64'),
+    });
+    expect(runInPage).toHaveBeenCalledWith(downloadMediaInPage, {
+      msgId: 'M1',
+      maxBytes: 1000,
+      timeoutMs: expect.any(Number) as number,
+      maxResolveSteps: expect.any(Number) as number,
+    });
+  });
+
+  it('still inlines a payload within the cap', async () => {
+    pageServing(3);
+
+    await expect(cap(understated(runInPage))).resolves.toEqual({
+      mimetype: 'video/mp4',
+      filename: 'clip.mp4',
+      data: Buffer.alloc(3).toString('base64'),
+    });
+  });
+
+  // The comparison in the page and the one that plans the download are each one character from the wrong one.
+  it('inlines a payload of exactly the cap and drops one a byte over it', async () => {
+    pageServing(1000);
+    await expect(cap(understated(runInPage))).resolves.toEqual({
+      mimetype: 'video/mp4',
+      filename: 'clip.mp4',
+      data: Buffer.alloc(1000).toString('base64'),
+    });
+
+    pageServing(1001);
+    await expect(cap(understated(runInPage))).resolves.toEqual({
+      mimetype: 'video/mp4',
+      filename: 'clip.mp4',
+      omitted: true,
+      sizeBytes: 1001,
+    });
+  });
+
+  it('drops a payload over the cap by its received length even when the page reports it small', async () => {
+    const data = Buffer.alloc(2000).toString('base64');
+    const page = jest.fn().mockResolvedValue({ mimetype: 'video/mp4', data, sizeBytes: 10 });
+
+    await expect(cap(understated(page))).resolves.toEqual(expect.objectContaining({ omitted: true, sizeBytes: 2000 }));
+  });
+
+  type PageCase = {
+    msgId?: string;
+    stage?: string;
+    resolvedStage?: string;
+    decrypt?: (opts: Record<string, unknown>) => Promise<ArrayBuffer>;
+    msg?: Record<string, unknown>;
+    getMsgMediaType?: (msg: Record<string, unknown>) => string;
+    mmsMediaTypesMissing?: boolean;
+  };
+  it.each<[string, PageCase, Record<string, unknown>]>([
+    ['a message the page does not hold', { msgId: 'M2' }, { unavailable: 'no_message' }],
+    [
+      'media the phone is re-uploading',
+      { stage: 'REUPLOADING' },
+      { unavailable: 'reuploading', stageAtEntry: 'REUPLOADING' },
+    ],
+    [
+      'media the server no longer has',
+      { decrypt: notFound },
+      { unavailable: 'not_found', stageAtEntry: 'RESOLVED', status: 404 },
+    ],
+  ])('returns unavailable exit for %s', async (_case, page, expected) => {
+    const resolveSpy = jest.fn(() => Promise.resolve());
+    const toBase64 = pageServing(5, { ...page, msg: { ...page.msg, downloadMedia: resolveSpy } });
+
+    await expect(downloadMediaInPage({ msgId: page.msgId ?? 'M1', maxBytes: 1000 })).resolves.toEqual({
+      ...expected,
+      elapsedMs: expect.any(Number) as number,
+    });
+    expect(toBase64).not.toHaveBeenCalled();
+    expect(resolveSpy).not.toHaveBeenCalled();
+  });
+
+  it('returns unavailable exit when the page message has no mediaData', async () => {
+    const toBase64 = pageServing(5);
+    const req = (g.window as { require: (m: string) => unknown }).require;
+    const origGet = (req('WAWebCollections') as { Msg: { get: (id: string) => unknown } }).Msg.get;
+    (g.window as { require: (m: string) => unknown }).require = (name: string) =>
+      name === 'WAWebCollections'
+        ? {
+            Msg: {
+              get: () => ({ type: 'video', mimetype: 'video/mp4' }),
+              getMessagesById: () => Promise.resolve({ messages: [] }),
+            },
+          }
+        : req(name);
+    expect(origGet).toBeDefined();
+
+    await expect(downloadMediaInPage({ msgId: 'M1', maxBytes: 1000 })).resolves.toEqual({
+      unavailable: 'no_media_data',
+      elapsedMs: expect.any(Number) as number,
+    });
+    expect(toBase64).not.toHaveBeenCalled();
+  });
+
+  it('fetches unresolved media without waiting for the page to resolve it', async () => {
+    const resolveSpy = jest.fn(() => Promise.resolve());
+    pageServing(5, { stage: 'INIT', msg: { downloadMedia: resolveSpy } });
+
+    await expect(downloadMediaInPage({ msgId: 'M1', maxBytes: 1000 })).resolves.toEqual({
+      mimetype: 'video/mp4',
+      filename: 'clip.mp4',
+      sizeBytes: 5,
+      data: Buffer.alloc(5).toString('base64'),
+      stageAtEntry: 'INIT',
+      via: 'first_fetch',
+    });
+    expect(resolveSpy).not.toHaveBeenCalled();
+  });
+
+  it('downloads media the page is still fetching', async () => {
+    const resolveSpy = jest.fn(() => Promise.resolve());
+    pageServing(5, { stage: 'FETCHING', resolvedStage: 'FETCHING', msg: { downloadMedia: resolveSpy } });
+
+    await expect(downloadMediaInPage({ msgId: 'M1', maxBytes: 1000 })).resolves.toEqual({
+      mimetype: 'video/mp4',
+      filename: 'clip.mp4',
+      sizeBytes: 5,
+      data: Buffer.alloc(5).toString('base64'),
+      stageAtEntry: 'FETCHING',
+      via: 'first_fetch',
+    });
+    expect(resolveSpy).not.toHaveBeenCalled();
+  });
+
+  it('downloads media whose page stage is an error', async () => {
+    const resolveSpy = jest.fn(() => Promise.resolve());
+    pageServing(5, { stage: 'ERROR_MISSING', msg: { downloadMedia: resolveSpy } });
+
+    await expect(downloadMediaInPage({ msgId: 'M1', maxBytes: 1000 })).resolves.toEqual({
+      mimetype: 'video/mp4',
+      filename: 'clip.mp4',
+      sizeBytes: 5,
+      data: Buffer.alloc(5).toString('base64'),
+      stageAtEntry: 'ERROR_MISSING',
+      via: 'first_fetch',
+    });
+    expect(resolveSpy).not.toHaveBeenCalled();
+  });
+
+  it('names the exit and fromMe when the server has no file', async () => {
+    resetInboundMediaDownloads();
+    const resolveSpy = jest.fn(() => Promise.resolve());
+    pageServing(5, { decrypt: notFound, msg: { downloadMedia: resolveSpy } });
+    const warn = jest.spyOn(LoggerService.prototype, 'warn').mockImplementation(() => undefined);
+
+    await expect(cap({ ...understated(runInPage), fromMe: true })).resolves.toEqual({
+      mimetype: 'video/mp4',
+      filename: undefined,
+      omitted: true,
+      sizeBytes: 10,
+    });
+    expect(resolveSpy).not.toHaveBeenCalled();
+    expect(getInboundMediaDownloads().omitted_error).toBe(1);
+    expect(warn).toHaveBeenCalledWith(
+      'Inbound media download returned nothing; emitting the omitted marker',
+      expect.objectContaining({
+        msgId: 'M1',
+        fromMe: true,
+        exit: 'not_found',
+        stageAtEntry: 'RESOLVED',
+        status: 404,
+        elapsedMs: expect.any(Number) as number,
+      }),
+    );
+  });
+
+  it('asks the page to resolve only after a failed fetch, then fetches from the fields the re-upload wrote', async () => {
+    const order: string[] = [];
+    const seenDecryptOpts: Array<Record<string, unknown>> = [];
+    const decrypt = jest.fn((opts: Record<string, unknown>) => {
+      order.push('decrypt');
+      seenDecryptOpts.push(opts);
+      if (opts.directPath === '/v/old') {
+        return Promise.reject(Object.assign(new Error('gone'), { status: 404 }));
+      }
+      if (opts.directPath === '/v/new') {
+        return Promise.resolve(new ArrayBuffer(5));
+      }
+      return Promise.reject(new Error(`unexpected path: ${String(opts.directPath)}`));
+    });
+    const downloadMedia = jest.fn(function (this: Record<string, unknown>) {
+      order.push('downloadMedia');
+      this.directPath = '/v/new';
+      this.mediaKey = 'k2';
+      this.encFilehash = 'ef2';
+      this.filehash = 'f2';
+      this.mediaKeyTimestamp = 2;
+      (this.mediaData as { mediaStage: string }).mediaStage = 'RESOLVED';
+      return Promise.resolve();
+    });
+    pageServing(5, {
+      stage: 'INIT',
+      decrypt,
+      msg: {
+        directPath: '/v/old',
+        mediaKey: 'k1',
+        encFilehash: 'ef1',
+        filehash: 'f1',
+        mediaKeyTimestamp: 1,
+        downloadMedia,
+      },
+    });
+
+    await expect(downloadMediaInPage({ msgId: 'M1', maxBytes: 1000, timeoutMs: 1000 })).resolves.toEqual({
+      mimetype: 'video/mp4',
+      filename: 'clip.mp4',
+      sizeBytes: 5,
+      data: Buffer.alloc(5).toString('base64'),
+      stageAtEntry: 'INIT',
+      via: 'after_resolve',
+    });
+    expect(order).toEqual(['decrypt', 'downloadMedia', 'decrypt']);
+    expect(downloadMedia).toHaveBeenCalledWith({ downloadEvenIfExpensive: true, rmrReason: 1 });
+    expect(seenDecryptOpts[1]).toEqual(
+      expect.objectContaining({
+        directPath: '/v/new',
+        mediaKey: 'k2',
+        encFilehash: 'ef2',
+        filehash: 'f2',
+        mediaKeyTimestamp: 2,
+      }),
+    );
+  });
+
+  it("fetches again after WhatsApp Web's step even when the stage still reads FETCHING", async () => {
+    const order: string[] = [];
+    let attempt = 0;
+    const decrypt = jest.fn(() => {
+      order.push('decrypt');
+      attempt++;
+      if (attempt === 1) return Promise.reject(Object.assign(new Error('gone'), { status: 404 }));
+      return Promise.resolve(new ArrayBuffer(5));
+    });
+    const downloadMedia = jest.fn(function (this: { mediaData: { mediaStage: string } }) {
+      order.push('downloadMedia');
+      this.mediaData.mediaStage = 'FETCHING';
+      return Promise.resolve();
+    });
+    pageServing(5, { stage: 'INIT', decrypt, msg: { downloadMedia } });
+    const debug = jest.spyOn(LoggerService.prototype, 'debug').mockImplementation(() => undefined);
+
+    await expect(cap(understated(runInPage))).resolves.toEqual({
+      mimetype: 'video/mp4',
+      filename: 'clip.mp4',
+      data: Buffer.alloc(5).toString('base64'),
+    });
+    expect(order).toEqual(['decrypt', 'downloadMedia', 'decrypt']);
+    expect(debug).toHaveBeenCalledWith(
+      'Inbound media fetched while WhatsApp Web had not resolved it',
+      expect.objectContaining({
+        msgId: 'M1',
+        fromMe: false,
+        stageAtEntry: 'INIT',
+        via: 'after_resolve',
+      }),
+    );
+  });
+
+  it('logs debug with fromMe true when an own-phone unresolved message succeeds on the first fetch', async () => {
+    resetInboundMediaDownloads();
+    pageServing(5, { stage: 'FETCHING' });
+    const debug = jest.spyOn(LoggerService.prototype, 'debug').mockImplementation(() => undefined);
+
+    await expect(cap({ ...understated(runInPage), fromMe: true })).resolves.toEqual({
+      mimetype: 'video/mp4',
+      filename: 'clip.mp4',
+      data: Buffer.alloc(5).toString('base64'),
+    });
+    expect(getInboundMediaDownloads().ok).toBe(1);
+    expect(debug).toHaveBeenCalledWith(
+      'Inbound media fetched while WhatsApp Web had not resolved it',
+      expect.objectContaining({
+        msgId: 'M1',
+        fromMe: true,
+        stageAtEntry: 'FETCHING',
+        via: 'first_fetch',
+      }),
+    );
+  });
+
+  it('tries isUserInitiated when the fallback resolve step left media unresolved and the fetch after it failed', async () => {
+    const resolveCalls: Array<Record<string, unknown>> = [];
+    let decryptAttempt = 0;
+    const decrypt = jest.fn(() => {
+      decryptAttempt++;
+      if (decryptAttempt <= 2) return Promise.reject(Object.assign(new Error('gone'), { status: 404 }));
+      return Promise.resolve(new ArrayBuffer(5));
+    });
+    const downloadMedia = jest.fn(function (
+      this: { mediaData: { mediaStage: string } },
+      opts: Record<string, unknown>,
+    ) {
+      resolveCalls.push(opts);
+      this.mediaData.mediaStage = resolveCalls.length === 1 ? 'NEED_POKE' : 'RESOLVED';
+      return Promise.resolve();
+    });
+    pageServing(5, { stage: 'INIT', decrypt, msg: { downloadMedia } });
+    const debug = jest.spyOn(LoggerService.prototype, 'debug').mockImplementation(() => undefined);
+
+    await expect(cap(understated(runInPage))).resolves.toEqual({
+      mimetype: 'video/mp4',
+      filename: 'clip.mp4',
+      data: Buffer.alloc(5).toString('base64'),
+    });
+    expect(resolveCalls).toEqual([
+      { downloadEvenIfExpensive: true, rmrReason: 1 },
+      { downloadEvenIfExpensive: true, rmrReason: 1, isUserInitiated: true },
+    ]);
+    expect(decrypt).toHaveBeenCalledTimes(3);
+    expect(debug).toHaveBeenCalledWith(
+      'Inbound media fetched while WhatsApp Web had not resolved it',
+      expect.objectContaining({
+        msgId: 'M1',
+        fromMe: false,
+        stageAtEntry: 'INIT',
+        via: 'after_resolve_user_initiated',
+      }),
+    );
+  });
+
+  it('returns reuploading when the fallback resolve step transitions stage to REUPLOADING', async () => {
+    const decrypt = jest.fn(notFound);
+    pageServing(5, { stage: 'INIT', resolvedStage: 'REUPLOADING', decrypt });
+
+    await expect(downloadMediaInPage({ msgId: 'M1', maxBytes: 1000, timeoutMs: 1000 })).resolves.toEqual({
+      unavailable: 'reuploading',
+      stageAtEntry: 'INIT',
+      stageAfterResolve: 'REUPLOADING',
+      elapsedMs: expect.any(Number) as number,
+    });
+    expect(decrypt).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns not_found with both stages without calling isUserInitiated when fallback reached RESOLVED and second fetch 404s', async () => {
+    const resolveCalls: Array<Record<string, unknown>> = [];
+    const decrypt = jest.fn(notFound);
+    const downloadMedia = jest.fn(function (
+      this: { mediaData: { mediaStage: string } },
+      opts: Record<string, unknown>,
+    ) {
+      resolveCalls.push(opts);
+      this.mediaData.mediaStage = 'RESOLVED';
+      return Promise.resolve();
+    });
+    pageServing(5, { stage: 'INIT', decrypt, msg: { downloadMedia } });
+
+    await expect(downloadMediaInPage({ msgId: 'M1', maxBytes: 1000, timeoutMs: 1000 })).resolves.toEqual({
+      unavailable: 'not_found',
+      stageAtEntry: 'INIT',
+      stageAfterResolve: 'RESOLVED',
+      status: 404,
+      elapsedMs: expect.any(Number) as number,
+    });
+    expect(resolveCalls).toEqual([{ downloadEvenIfExpensive: true, rmrReason: 1 }]);
+    expect(decrypt).toHaveBeenCalledTimes(2);
+  });
+
+  it('returns over-cap marker without a second fetch when the fallback resolve step reveals a size over the cap', async () => {
+    const decrypt = jest.fn(notFound);
+    const downloadMedia = jest.fn(function (this: { mediaData: { mediaStage: string }; mediaObject?: unknown }) {
+      this.mediaData.mediaStage = 'RESOLVED';
+      this.mediaObject = { mediaBlob: { size: 4096 } };
+      return Promise.resolve();
+    });
+    pageServing(5, { stage: 'INIT', decrypt, msg: { downloadMedia } });
+
+    await expect(downloadMediaInPage({ msgId: 'M1', maxBytes: 1000, timeoutMs: 1000 })).resolves.toEqual({
+      mimetype: 'video/mp4',
+      filename: 'clip.mp4',
+      sizeBytes: 4096,
+      data: '',
+    });
+    expect(decrypt).toHaveBeenCalledTimes(1);
+  });
+
+  it('swallows a resolve step rejection and lets the second fetch decide', async () => {
+    let attempt = 0;
+    const decrypt = jest.fn(() => {
+      attempt++;
+      if (attempt === 1) return Promise.reject(Object.assign(new Error('gone'), { status: 404 }));
+      return Promise.resolve(new ArrayBuffer(5));
+    });
+    pageServing(5, {
+      stage: 'INIT',
+      decrypt,
+      msg: { downloadMedia: () => Promise.reject(new Error('resolve refused')) },
+    });
+
+    await expect(downloadMediaInPage({ msgId: 'M1', maxBytes: 1000, timeoutMs: 1000 })).resolves.toEqual({
+      mimetype: 'video/mp4',
+      filename: 'clip.mp4',
+      sizeBytes: 5,
+      data: Buffer.alloc(5).toString('base64'),
+      stageAtEntry: 'INIT',
+      via: 'after_resolve',
+    });
+  });
+
+  it('recovers after a non-404 first fetch error when the fallback resolve step succeeds', async () => {
+    let attempt = 0;
+    const decrypt = jest.fn(() => {
+      attempt++;
+      if (attempt === 1) return Promise.reject(Object.assign(new Error('temp error'), { status: 500 }));
+      return Promise.resolve(new ArrayBuffer(5));
+    });
+    pageServing(5, { stage: 'INIT', decrypt });
+
+    await expect(downloadMediaInPage({ msgId: 'M1', maxBytes: 1000, timeoutMs: 1000 })).resolves.toEqual({
+      mimetype: 'video/mp4',
+      filename: 'clip.mp4',
+      sizeBytes: 5,
+      data: Buffer.alloc(5).toString('base64'),
+      stageAtEntry: 'INIT',
+      via: 'after_resolve',
+    });
+  });
+
+  // #2312: WhatsApp Business `interactive` messages with a media header carry `msg.type === 'interactive'`,
+  // which WAWebWamMediaMetricUtils rejects with `webMediaType is invalid: interactive`. Ask WAWebMmsMediaTypes
+  // for the MMS media type (matching WAWebMediaDownloadMsg) and fall back cleanly when unavailable.
+  it.each<[string, Record<string, unknown>, string, string]>([
+    [
+      'interactive message with image header',
+      { type: 'interactive', mimetype: 'image/jpeg', filename: undefined, interactiveHeader: { mediaType: 'IMAGE' } },
+      'image',
+      'image/jpeg',
+    ],
+    [
+      'interactive message with video header',
+      { type: 'interactive', mimetype: 'video/mp4', filename: undefined, interactiveHeader: { mediaType: 'VIDEO' } },
+      'video',
+      'video/mp4',
+    ],
+    [
+      'interactive message with document header',
+      {
+        type: 'interactive',
+        mimetype: 'application/pdf',
+        filename: 'brochure.pdf',
+        interactiveHeader: { mediaType: 'DOCUMENT' },
+      },
+      'document',
+      'application/pdf',
+    ],
+    [
+      'interactive message with product header',
+      {
+        type: 'interactive',
+        mimetype: 'image/jpeg',
+        filename: undefined,
+        interactiveHeader: { mediaType: 'PRODUCT' },
+      },
+      'product',
+      'image/jpeg',
+    ],
+    [
+      'newsletter image message with staticUrl',
+      { type: 'image', mimetype: 'image/jpeg', filename: undefined, staticUrl: 'https://mmg.whatsapp.net/o1/v/t24/x' },
+      'newsletter-image',
+      'image/jpeg',
+    ],
+    ['gif video message', { type: 'video', mimetype: 'video/mp4', isGif: true }, 'gif', 'video/mp4'],
+  ])('passes WAWebMmsMediaTypes.getMsgMediaType for %s', async (_label, msgOverrides, expectedType, expectedMime) => {
+    const decrypt = jest.fn((opts: Record<string, unknown>) => {
+      if (opts.type === 'interactive') {
+        return Promise.reject(new Error('webMediaType is invalid: interactive'));
+      }
+      return Promise.resolve(new ArrayBuffer(4));
+    });
+    const getMsgMediaType = jest.fn(() => expectedType);
+    pageServing(4, { msg: msgOverrides, decrypt, getMsgMediaType });
+
+    await expect(downloadMediaInPage({ msgId: 'M1', maxBytes: 1000 })).resolves.toMatchObject({
+      mimetype: expectedMime,
+      sizeBytes: 4,
+      data: Buffer.alloc(4).toString('base64'),
+    });
+    expect(getMsgMediaType).toHaveBeenCalledTimes(1);
+    expect(decrypt).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: expectedType,
+        mimetype: expectedMime,
+        ...(msgOverrides.staticUrl ? { staticUrl: msgOverrides.staticUrl } : {}),
+      }),
+    );
+  });
+
+  it('downloads inbound interactive image media end-to-end through capInboundMediaFor', async () => {
+    const decrypt = jest.fn((opts: Record<string, unknown>) => {
+      if (opts.type !== 'image') {
+        return Promise.reject(new Error(`webMediaType is invalid: ${String(opts.type)}`));
+      }
+      return Promise.resolve(new ArrayBuffer(6));
+    });
+    pageServing(6, {
+      msg: {
+        type: 'interactive',
+        mimetype: 'image/jpeg',
+        filename: undefined,
+        interactiveHeader: { mediaType: 'IMAGE' },
+      },
+      decrypt,
+      getMsgMediaType: () => 'image',
+    });
+    const interactiveMsg = {
+      id: { _serialized: 'M1' },
+      type: 'interactive',
+      hasMedia: true,
+      _data: { size: 6, mimetype: 'image/jpeg' },
+      ...onPage(runInPage),
+    };
+
+    await expect(cap(interactiveMsg)).resolves.toEqual({
+      mimetype: 'image/jpeg',
+      filename: undefined,
+      data: Buffer.alloc(6).toString('base64'),
+    });
+  });
+
+  it.each<
+    [
+      string,
+      Record<string, unknown>,
+      string,
+      { mmsMediaTypesMissing?: boolean; throws?: boolean; returnedType?: string },
+    ]
+  >([
+    [
+      'consolidated mediaData.type when WAWebMmsMediaTypes is missing',
+      {
+        type: 'interactive',
+        mimetype: 'image/jpeg',
+        mediaData: { type: 'image' },
+      },
+      'image',
+      { mmsMediaTypesMissing: true },
+    ],
+    [
+      'interactiveHeader.mediaType over mimetype when getMsgMediaType throws (e.g. PNG sent as DOCUMENT)',
+      {
+        type: 'interactive',
+        mimetype: 'image/png',
+        mediaData: { type: 'interactive' },
+        interactiveHeader: { mediaType: 'DOCUMENT' },
+      },
+      'document',
+      { throws: true },
+    ],
+    [
+      'mimetype image/* when interactive header and mediaData.type are absent',
+      { type: 'interactive', mimetype: 'IMAGE/JPEG', mediaData: { type: 'unknown' } },
+      'image',
+      { throws: true },
+    ],
+    [
+      'mimetype video/* when interactive header is absent',
+      { type: 'interactive', mimetype: 'video/mp4' },
+      'video',
+      { mmsMediaTypesMissing: true },
+    ],
+    [
+      'mimetype audio/* when interactive header is absent',
+      { type: 'interactive', mimetype: 'audio/ogg; codecs=opus' },
+      'audio',
+      { mmsMediaTypesMissing: true },
+    ],
+    [
+      'mimetype non-AV fallback to document when interactive header is absent',
+      { type: 'interactive', mimetype: 'application/pdf' },
+      'document',
+      { mmsMediaTypesMissing: true },
+    ],
+    [
+      'native_flow fallback via mimetype when getMsgMediaType returns native_flow',
+      { type: 'native_flow', mimetype: 'image/jpeg' },
+      'image',
+      {},
+    ],
+    [
+      'instant_image fallback to image when WAWebMmsMediaTypes is missing',
+      { type: 'instant_image', mimetype: 'image/jpeg', mediaData: { type: 'instant_image' } },
+      'image',
+      { mmsMediaTypesMissing: true },
+    ],
+    [
+      'instant_video fallback to video when WAWebMmsMediaTypes is missing',
+      { type: 'instant_video', mimetype: 'video/mp4', mediaData: { type: 'instant_video' } },
+      'video',
+      { mmsMediaTypesMissing: true },
+    ],
+    [
+      'hsm fallback via mimetype when WAWebMmsMediaTypes is missing',
+      { type: 'hsm', mimetype: 'image/jpeg', mediaData: { type: 'hsm' } },
+      'image',
+      { mmsMediaTypesMissing: true },
+    ],
+    [
+      'buttons fallback via mimetype when getMsgMediaType returns non-MMS buttons',
+      { type: 'buttons', mimetype: 'video/mp4', mediaData: { type: 'buttons' } },
+      'video',
+      { returnedType: 'buttons' },
+    ],
+    [
+      'template fallback via interactiveHeader over mimetype when WAWebMmsMediaTypes is missing',
+      {
+        type: 'template',
+        mimetype: 'image/png',
+        mediaData: { type: 'template' },
+        interactiveHeader: { mediaType: 'DOCUMENT' },
+      },
+      'document',
+      { mmsMediaTypesMissing: true },
+    ],
+    [
+      'template fallback via mimetype when header is absent and getMsgMediaType returns template',
+      { type: 'template', mimetype: 'application/pdf', mediaData: { type: 'template' } },
+      'document',
+      { returnedType: 'template' },
+    ],
+    [
+      'allow-listed ptt keeps ptt instead of downgrading via audio/* mimetype',
+      { type: 'ptt', mimetype: 'audio/ogg; codecs=opus' },
+      'ptt',
+      { mmsMediaTypesMissing: true },
+    ],
+    [
+      'allow-listed sticker keeps sticker instead of downgrading via image/* mimetype',
+      { type: 'sticker', mimetype: 'image/webp' },
+      'sticker',
+      { mmsMediaTypesMissing: true },
+    ],
+    [
+      'allow-listed ptv keeps ptv instead of downgrading via video/* mimetype',
+      { type: 'ptv', mimetype: 'video/mp4' },
+      'ptv',
+      { mmsMediaTypesMissing: true },
+    ],
+    [
+      'allow-listed document keeps document instead of downgrading via image/* mimetype',
+      { type: 'document', mimetype: 'image/png' },
+      'document',
+      { mmsMediaTypesMissing: true },
+    ],
+  ])('falls back to %s', async (_label, msgOverrides, expectedType, opts) => {
+    const decrypt = jest.fn(() => Promise.resolve(new ArrayBuffer(3)));
+    pageServing(3, {
+      msg: msgOverrides,
+      decrypt,
+      mmsMediaTypesMissing: opts.mmsMediaTypesMissing,
+      getMsgMediaType: opts.throws
+        ? () => {
+            throw new Error('msg is not a media msg: interactive');
+          }
+        : opts.returnedType
+          ? () => opts.returnedType!
+          : msgOverrides.type === 'native_flow'
+            ? () => 'native_flow'
+            : undefined,
+    });
+
+    await expect(downloadMediaInPage({ msgId: 'M1', maxBytes: 1000 })).resolves.toMatchObject({
+      sizeBytes: 3,
+      data: Buffer.alloc(3).toString('base64'),
+    });
+    expect(decrypt).toHaveBeenCalledWith(expect.objectContaining({ type: expectedType }));
+  });
+
+  it('refuses over-cap media from in-page metadata before calling downloadAndMaybeDecrypt', async () => {
+    const decrypt = jest.fn(() => Promise.resolve(new ArrayBuffer(4)));
+    const toBase64 = pageServing(4, {
+      msg: { size: 5000 },
+      decrypt,
+    });
+
+    await expect(downloadMediaInPage({ msgId: 'M1', maxBytes: 1000 })).resolves.toEqual({
+      mimetype: 'video/mp4',
+      filename: 'clip.mp4',
+      sizeBytes: 5000,
+      data: '',
+    });
+    expect(decrypt).not.toHaveBeenCalled();
+    expect(toBase64).not.toHaveBeenCalled();
+  });
+
+  it('refuses over-cap media when mediaObject.mediaBlob.size exceeds cap after resolve', async () => {
+    const decrypt = jest.fn(() => Promise.resolve(new ArrayBuffer(4)));
+    const toBase64 = pageServing(4, {
+      stage: 'INIT',
+      msg: { mediaObject: { mediaBlob: { size: 4096 } } },
+      decrypt,
+    });
+
+    await expect(downloadMediaInPage({ msgId: 'M1', maxBytes: 1000 })).resolves.toEqual({
+      mimetype: 'video/mp4',
+      filename: 'clip.mp4',
+      sizeBytes: 4096,
+      data: '',
+    });
+    expect(decrypt).not.toHaveBeenCalled();
+    expect(toBase64).not.toHaveBeenCalled();
+  });
+
+  it('aborts downloadAndMaybeDecrypt via signal when onProgress reports Content-Length over cap', async () => {
+    let observedSignal: AbortSignal | undefined;
+    const decrypt = jest.fn((opts: Record<string, unknown>) => {
+      observedSignal = opts.signal as AbortSignal | undefined;
+      const onProgress = opts.onProgress as ((event: { loaded: number; total: number }) => void) | undefined;
+      return new Promise<ArrayBuffer>((resolve, reject) => {
+        observedSignal?.addEventListener(
+          'abort',
+          () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })),
+          { once: true },
+        );
+        onProgress?.({ loaded: 128, total: 5000 });
+        if (!observedSignal?.aborted) {
+          resolve(new ArrayBuffer(5000));
+        }
+      });
+    });
+    const toBase64 = pageServing(5000, { msg: { mediaKey: 'enc-key' }, decrypt });
+
+    await expect(downloadMediaInPage({ msgId: 'M1', maxBytes: 1000 })).resolves.toEqual({
+      mimetype: 'video/mp4',
+      filename: 'clip.mp4',
+      sizeBytes: 5000,
+      data: '',
+    });
+    expect(observedSignal?.aborted).toBe(true);
+    expect(toBase64).not.toHaveBeenCalled();
+  });
+
+  it('returns the over-cap marker even if downloadAndMaybeDecrypt swallows AbortError and resolves a truncated buffer', async () => {
+    const decrypt = jest.fn((opts: Record<string, unknown>) => {
+      const onProgress = opts.onProgress as ((event: { loaded: number; total: number }) => void) | undefined;
+      onProgress?.({ loaded: 128, total: 5000 });
+      // Simulates a build that catches AbortError internally and resolves an empty/truncated buffer.
+      return Promise.resolve(new ArrayBuffer(0));
+    });
+    const toBase64 = pageServing(0, { decrypt });
+
+    await expect(downloadMediaInPage({ msgId: 'M1', maxBytes: 1000 })).resolves.toEqual({
+      mimetype: 'video/mp4',
+      filename: 'clip.mp4',
+      sizeBytes: 5000,
+      data: '',
+    });
+    expect(toBase64).not.toHaveBeenCalled();
+  });
+
+  it('aborts an over-cap transfer of unresolved media without resolving it in the page', async () => {
+    let observedSignal: AbortSignal | undefined;
+    const resolveSpy = jest.fn(() => Promise.resolve());
+    const decrypt = jest.fn((opts: Record<string, unknown>) => {
+      observedSignal = opts.signal as AbortSignal | undefined;
+      const onProgress = opts.onProgress as ((event: { loaded: number; total: number }) => void) | undefined;
+      return new Promise<ArrayBuffer>((resolve, reject) => {
+        observedSignal?.addEventListener(
+          'abort',
+          () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })),
+          { once: true },
+        );
+        onProgress?.({ loaded: 128, total: 5000 });
+        if (!observedSignal?.aborted) resolve(new ArrayBuffer(5000));
+      });
+    });
+    pageServing(5000, { stage: 'INIT', msg: { mediaKey: 'enc-key', downloadMedia: resolveSpy }, decrypt });
+
+    await expect(downloadMediaInPage({ msgId: 'M1', maxBytes: 1000 })).resolves.toEqual({
+      mimetype: 'video/mp4',
+      filename: 'clip.mp4',
+      sizeBytes: 5000,
+      data: '',
+    });
+    expect(observedSignal?.aborted).toBe(true);
+    expect(resolveSpy).not.toHaveBeenCalled();
+  });
+
+  it('arms the deadline before the first network step', async () => {
+    jest.useFakeTimers();
+    try {
+      let observedSignal: AbortSignal | undefined;
+      const resolveSpy = jest.fn(() => Promise.resolve());
+      const decrypt = jest.fn((opts: Record<string, unknown>) => {
+        observedSignal = opts.signal as AbortSignal | undefined;
+        return new Promise<ArrayBuffer>((_resolve, reject) => {
+          observedSignal?.addEventListener(
+            'abort',
+            () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })),
+            { once: true },
+          );
+        });
+      });
+      pageServing(5, { stage: 'INIT', msg: { downloadMedia: resolveSpy }, decrypt });
+      (g.window as { Debug?: unknown }).Debug = { VERSION: '2.3000.1' };
+
+      const pending = downloadMediaInPage({ msgId: 'M1', maxBytes: 1000, timeoutMs: 50 });
+      const settled = pending.catch((err: unknown) => err);
+      await jest.advanceTimersByTimeAsync(50);
+
+      expect(observedSignal?.aborted).toBe(true);
+      const err = await settled;
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toContain('Inbound media download timed out after 50ms');
+      expect(resolveSpy).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('shares one deadline between the fetch, the page resolve step, and the second fetch', async () => {
+    jest.useFakeTimers();
+    try {
+      let observedSignal: AbortSignal | undefined;
+      let attempt = 0;
+      const decrypt = jest.fn((opts: Record<string, unknown>) => {
+        attempt++;
+        if (attempt === 1) return Promise.reject(Object.assign(new Error('gone'), { status: 404 }));
+        observedSignal = opts.signal as AbortSignal | undefined;
+        return new Promise<ArrayBuffer>((_resolve, reject) => {
+          observedSignal?.addEventListener(
+            'abort',
+            () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })),
+            { once: true },
+          );
+        });
+      });
+      pageServing(5, {
+        stage: 'INIT',
+        decrypt,
+        msg: {
+          downloadMedia: function (this: { mediaData: { mediaStage: string } }) {
+            return new Promise<void>(resolve => {
+              setTimeout(() => {
+                this.mediaData.mediaStage = 'RESOLVED';
+                resolve();
+              }, 30);
+            });
+          },
+        },
+      });
+      (g.window as { Debug?: unknown }).Debug = { VERSION: '2.3000.1' };
+
+      const pending = downloadMediaInPage({ msgId: 'M1', maxBytes: 1000, timeoutMs: 50 });
+      const settled = pending.catch((err: unknown) => err);
+      // 30ms spent in msg.downloadMedia leaves 20ms for the second fetch.
+      await jest.advanceTimersByTimeAsync(49);
+      expect(observedSignal?.aborted).toBe(false);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(observedSignal?.aborted).toBe(true);
+      const err = await settled;
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toContain('Inbound media download timed out after 50ms');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('does not fetch again after a resolve step that outlived the deadline', async () => {
+    jest.useFakeTimers();
+    try {
+      const decrypt = jest.fn(notFound);
+      pageServing(5, {
+        stage: 'INIT',
+        decrypt,
+        msg: {
+          downloadMedia: function (this: { mediaData: { mediaStage: string } }) {
+            return new Promise<void>(resolve => {
+              setTimeout(() => {
+                this.mediaData.mediaStage = 'RESOLVED';
+                resolve();
+              }, 60);
+            });
+          },
+        },
+      });
+      (g.window as { Debug?: unknown }).Debug = { VERSION: '2.3000.1' };
+
+      const pending = downloadMediaInPage({ msgId: 'M1', maxBytes: 1000, timeoutMs: 50 });
+      const settled = pending.catch((err: unknown) => err);
+      await jest.advanceTimersByTimeAsync(60);
+
+      const err = await settled;
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toContain('Inbound media download timed out after 50ms');
+      expect(decrypt).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("releases the caller at the deadline and keeps the slot while the page's resolve step runs", async () => {
+    const origConc = process.env.INBOUND_MEDIA_CONCURRENCY;
+    const origTimeout = process.env.MEDIA_DOWNLOAD_TIMEOUT_MS;
+    process.env.INBOUND_MEDIA_CONCURRENCY = '1';
+    process.env.MEDIA_DOWNLOAD_TIMEOUT_MS = '50';
+    resetInboundMediaDownloads();
+    jest.useFakeTimers();
+    try {
+      const adapter = new WhatsAppWebJsAdapter({
+        sessionId: 'media-resolve-slot',
+        sessionDataPath: './data/sessions',
+        puppeteer: {},
+      });
+      const runCap = (m: unknown): Promise<unknown> =>
+        (adapter as unknown as { capInboundMediaFor: (msg: unknown) => Promise<unknown> }).capInboundMediaFor(m);
+      let releaseStep!: () => void;
+      const pageCalls: string[] = [];
+      const pageMsg1: Record<string, unknown> & { mediaData: { mediaStage: string } } = {
+        type: 'video',
+        mimetype: 'video/mp4',
+        filename: 'clip1.mp4',
+        directPath: '/v/1',
+        mediaData: { mediaStage: 'INIT' },
+        downloadMedia: () =>
+          new Promise<void>(resolve => {
+            releaseStep = () => {
+              pageMsg1.mediaData.mediaStage = 'RESOLVED';
+              resolve();
+            };
+          }),
+      };
+      const pageMsg2 = {
+        type: 'video',
+        mimetype: 'video/mp4',
+        filename: 'clip2.mp4',
+        directPath: '/v/2',
+        mediaData: { mediaStage: 'RESOLVED' },
+        downloadMedia: () => Promise.resolve(),
+      };
+      g.window = {
+        require: (name: string) => {
+          if (name === 'WAWebCollections') {
+            return {
+              Msg: {
+                get: (id: string) => (id === 'M1' ? pageMsg1 : id === 'M2' ? pageMsg2 : undefined),
+                getMessagesById: () => Promise.resolve({ messages: [] }),
+              },
+            };
+          }
+          if (name === 'WAWebMmsMediaTypes') return {};
+          return {
+            downloadManager: {
+              downloadAndMaybeDecrypt: (opts: Record<string, unknown>) => {
+                if (opts.directPath === '/v/1')
+                  return Promise.reject(Object.assign(new Error('gone'), { status: 404 }));
+                return Promise.resolve(new ArrayBuffer(4));
+              },
+            },
+          };
+        },
+        WWebJS: { arrayBufferToBase64Async: (b: ArrayBuffer) => Promise.resolve(Buffer.from(b).toString('base64')) },
+      };
+      const evalTracked = jest.fn((fn: (arg: { msgId: string }) => Promise<unknown>, arg: { msgId: string }) => {
+        pageCalls.push(arg.msgId);
+        return fn(arg);
+      });
+
+      const p1 = runCap({
+        id: { _serialized: 'M1' },
+        _data: { size: 4, mimetype: 'video/mp4' },
+        ...onPage(evalTracked),
+      });
+      // M2 arrives 25ms later so its own 50ms deadline outlasts M1's deadline and the slot handover.
+      await jest.advanceTimersByTimeAsync(25);
+      const p2 = runCap({
+        id: { _serialized: 'M2' },
+        _data: { size: 4, mimetype: 'video/mp4' },
+        ...onPage(evalTracked),
+      });
+
+      await jest.advanceTimersByTimeAsync(25);
+      await expect(p1).resolves.toEqual(expect.objectContaining({ omitted: true }));
+      expect(getInboundMediaDownloads().omitted_timeout).toBe(1);
+      expect(pageCalls).toEqual(['M1']);
+
+      releaseStep();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(pageCalls).toEqual(['M1', 'M2']);
+      await expect(p2).resolves.toEqual(expect.objectContaining({ data: Buffer.alloc(4).toString('base64') }));
+    } finally {
+      jest.useRealTimers();
+      if (origConc === undefined) delete process.env.INBOUND_MEDIA_CONCURRENCY;
+      else process.env.INBOUND_MEDIA_CONCURRENCY = origConc;
+      if (origTimeout === undefined) delete process.env.MEDIA_DOWNLOAD_TIMEOUT_MS;
+      else process.env.MEDIA_DOWNLOAD_TIMEOUT_MS = origTimeout;
+    }
+  });
+
+  it("skips WhatsApp Web's resolve step while the cap's worth already runs", async () => {
+    const resolveSpy = jest.fn(() => Promise.resolve());
+    pageServing(5, { stage: 'INIT', decrypt: notFound, msg: { downloadMedia: resolveSpy } });
+    (g.window as { __openwaInboundResolveSteps?: number }).__openwaInboundResolveSteps = 2;
+
+    await expect(
+      downloadMediaInPage({ msgId: 'M1', maxBytes: 1000, timeoutMs: 1000, maxResolveSteps: 2 }),
+    ).resolves.toEqual({
+      unavailable: 'not_found',
+      stageAtEntry: 'INIT',
+      status: 404,
+      resolveSkipped: 'busy',
+      elapsedMs: expect.any(Number) as number,
+    });
+    expect(resolveSpy).not.toHaveBeenCalled();
+    expect((g.window as { __openwaInboundResolveSteps?: number }).__openwaInboundResolveSteps).toBe(2);
+  });
+
+  it('counts a resolve step until it settles, whether it resolves or rejects', async () => {
+    let settleStep!: () => void;
+    pageServing(5, {
+      stage: 'INIT',
+      decrypt: notFound,
+      msg: {
+        downloadMedia: function (this: { mediaData: { mediaStage: string } }) {
+          return new Promise<void>(resolve => {
+            settleStep = () => {
+              this.mediaData.mediaStage = 'RESOLVED';
+              resolve();
+            };
+          });
+        },
+      },
+    });
+    const run1 = downloadMediaInPage({ msgId: 'M1', maxBytes: 1000, timeoutMs: 1000, maxResolveSteps: 2 });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect((g.window as { __openwaInboundResolveSteps?: number }).__openwaInboundResolveSteps).toBe(1);
+    settleStep();
+    await run1;
+    expect((g.window as { __openwaInboundResolveSteps?: number }).__openwaInboundResolveSteps).toBe(0);
+
+    let rejectStep!: (err: Error) => void;
+    let calls = 0;
+    pageServing(5, {
+      stage: 'INIT',
+      decrypt: notFound,
+      msg: {
+        downloadMedia: function (this: { mediaData: { mediaStage: string } }) {
+          calls++;
+          if (calls === 1) {
+            return new Promise<void>((_resolve, reject) => {
+              rejectStep = reject;
+            });
+          }
+          this.mediaData.mediaStage = 'RESOLVED';
+          return Promise.reject(new Error('step rejected'));
+        },
+      },
+    });
+    const run2 = downloadMediaInPage({ msgId: 'M1', maxBytes: 1000, timeoutMs: 1000, maxResolveSteps: 2 });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect((g.window as { __openwaInboundResolveSteps?: number }).__openwaInboundResolveSteps).toBe(1);
+    rejectStep(new Error('step rejected'));
+    await run2;
+    expect((g.window as { __openwaInboundResolveSteps?: number }).__openwaInboundResolveSteps).toBe(0);
+  });
+
+  it('keeps counting a resolve step that outlives its call', async () => {
+    const resolveSpy = jest.fn(() => Promise.resolve());
+    pageServing(5, {
+      stage: 'INIT',
+      decrypt: notFound,
+      msg: { downloadMedia: () => new Promise<void>(() => undefined) },
+    });
+    void downloadMediaInPage({ msgId: 'M1', maxBytes: 1000, timeoutMs: 1000, maxResolveSteps: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect((g.window as { __openwaInboundResolveSteps?: number }).__openwaInboundResolveSteps).toBe(1);
+
+    // Replace Msg.get to return a second message with resolveSpy on the same window.
+    const req = (g.window as { require: (m: string) => unknown }).require;
+    const msg2 = {
+      type: 'video',
+      mimetype: 'video/mp4',
+      mediaData: { mediaStage: 'INIT' },
+      downloadMedia: resolveSpy,
+    };
+    (g.window as { require: (m: string) => unknown }).require = (name: string) =>
+      name === 'WAWebCollections'
+        ? { Msg: { get: () => msg2, getMessagesById: () => Promise.resolve({ messages: [] }) } }
+        : req(name);
+
+    await expect(
+      downloadMediaInPage({ msgId: 'M2', maxBytes: 1000, timeoutMs: 1000, maxResolveSteps: 1 }),
+    ).resolves.toEqual({
+      unavailable: 'not_found',
+      stageAtEntry: 'INIT',
+      status: 404,
+      resolveSkipped: 'busy',
+      elapsedMs: expect.any(Number) as number,
+    });
+    expect(resolveSpy).not.toHaveBeenCalled();
+  });
+
+  it('passes only the remaining timeout budget to downloadMediaInPage after waiting in the concurrency queue', async () => {
+    const origConc = process.env.INBOUND_MEDIA_CONCURRENCY;
+    const origTimeout = process.env.MEDIA_DOWNLOAD_TIMEOUT_MS;
+    process.env.INBOUND_MEDIA_CONCURRENCY = '1';
+    process.env.MEDIA_DOWNLOAD_TIMEOUT_MS = '100';
+    jest.useFakeTimers();
+    try {
+      const adapter = new WhatsAppWebJsAdapter({
+        sessionId: 'media-queue-budget',
+        sessionDataPath: './data/sessions',
+        puppeteer: {},
+      });
+      const runCap = (msg: unknown): Promise<unknown> =>
+        (adapter as unknown as { capInboundMediaFor: (m: unknown) => Promise<unknown> }).capInboundMediaFor(msg);
+      const seenTimeouts: Array<number | undefined> = [];
+      let releaseFirst!: () => void;
+      const eval1 = jest.fn((_fn: unknown, arg: { timeoutMs?: number }) => {
+        seenTimeouts.push(arg.timeoutMs);
+        return new Promise(resolve => {
+          releaseFirst = () =>
+            resolve({ mimetype: 'video/mp4', sizeBytes: 3, data: Buffer.alloc(3).toString('base64') });
+        });
+      });
+      const eval2 = jest.fn((_fn: unknown, arg: { timeoutMs?: number }) => {
+        seenTimeouts.push(arg.timeoutMs);
+        return Promise.resolve({ mimetype: 'video/mp4', sizeBytes: 3, data: Buffer.alloc(3).toString('base64') });
+      });
+
+      const first = runCap({ id: { _serialized: 'M1' }, _data: { size: 3, mimetype: 'video/mp4' }, ...onPage(eval1) });
+      const second = runCap({ id: { _serialized: 'M2' }, _data: { size: 3, mimetype: 'video/mp4' }, ...onPage(eval2) });
+
+      await jest.advanceTimersByTimeAsync(60);
+      releaseFirst();
+      await Promise.all([first, second]);
+
+      expect(seenTimeouts).toEqual([100, 40]);
+    } finally {
+      jest.useRealTimers();
+      if (origConc === undefined) delete process.env.INBOUND_MEDIA_CONCURRENCY;
+      else process.env.INBOUND_MEDIA_CONCURRENCY = origConc;
+      if (origTimeout === undefined) delete process.env.MEDIA_DOWNLOAD_TIMEOUT_MS;
+      else process.env.MEDIA_DOWNLOAD_TIMEOUT_MS = origTimeout;
+    }
+  });
+
+  it('does not abort encrypted media within the AES-CBC + HMAC framing overhead', async () => {
+    let observedSignal: AbortSignal | undefined;
+    const decrypt = jest.fn((opts: Record<string, unknown>) => {
+      observedSignal = opts.signal as AbortSignal | undefined;
+      const onProgress = opts.onProgress as ((event: { loaded: number; total: number }) => void) | undefined;
+      onProgress?.({ loaded: 1026, total: 1026 });
+      return Promise.resolve(new ArrayBuffer(1000));
+    });
+    pageServing(1000, { msg: { mediaKey: 'enc-key' }, decrypt });
+
+    await expect(downloadMediaInPage({ msgId: 'M1', maxBytes: 1000 })).resolves.toEqual({
+      mimetype: 'video/mp4',
+      filename: 'clip.mp4',
+      sizeBytes: 1000,
+      data: Buffer.alloc(1000).toString('base64'),
+    });
+    expect(observedSignal?.aborted).toBe(false);
+  });
+
+  it('aborts the in-page AbortController signal when timeoutMs expires', async () => {
+    jest.useFakeTimers();
+    try {
+      let observedSignal: AbortSignal | undefined;
+      const decrypt = jest.fn((opts: Record<string, unknown>) => {
+        observedSignal = opts.signal as AbortSignal | undefined;
+        return new Promise<ArrayBuffer>((_resolve, reject) => {
+          observedSignal?.addEventListener(
+            'abort',
+            () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })),
+            { once: true },
+          );
+        });
+      });
+      pageServing(5, { decrypt });
+      (g.window as { Debug?: unknown }).Debug = { VERSION: '2.3000.1' };
+
+      const pending = downloadMediaInPage({ msgId: 'M1', maxBytes: 1000, timeoutMs: 50 });
+      const settled = pending.catch((err: unknown) => err);
+      await jest.advanceTimersByTimeAsync(50);
+
+      expect(observedSignal?.aborted).toBe(true);
+      const err = await settled;
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toContain('Inbound media download timed out after 50ms');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('emits omitted marker and logs timeout once when in-page abort fires under capInboundMediaFor', async () => {
+    const origTimeout = process.env.MEDIA_DOWNLOAD_TIMEOUT_MS;
+    process.env.MEDIA_DOWNLOAD_TIMEOUT_MS = '50';
+    jest.useFakeTimers();
+    try {
+      let observedSignal: AbortSignal | undefined;
+      const decrypt = jest.fn((opts: Record<string, unknown>) => {
+        observedSignal = opts.signal as AbortSignal | undefined;
+        return new Promise<ArrayBuffer>((_resolve, reject) => {
+          observedSignal?.addEventListener(
+            'abort',
+            () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })),
+            { once: true },
+          );
+        });
+      });
+      pageServing(5, { decrypt });
+      const warn = jest.spyOn(LoggerService.prototype, 'warn').mockImplementation(() => undefined);
+
+      const pending = cap(understated(runInPage));
+      await jest.advanceTimersByTimeAsync(50);
+
+      await expect(pending).resolves.toEqual({
+        mimetype: 'video/mp4',
+        filename: undefined,
+        omitted: true,
+        sizeBytes: 10,
+      });
+      expect(observedSignal?.aborted).toBe(true);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith(
+        'Inbound media download timed out (MEDIA_DOWNLOAD_TIMEOUT_MS); emitting message without media',
+        expect.objectContaining({ msgId: 'M1' }),
+      );
+    } finally {
+      jest.useRealTimers();
+      if (origTimeout === undefined) delete process.env.MEDIA_DOWNLOAD_TIMEOUT_MS;
+      else process.env.MEDIA_DOWNLOAD_TIMEOUT_MS = origTimeout;
+    }
+  });
+
+  it('tracks ok, omitted_cap, omitted_error, and omitted_timeout outcomes and warns once per WhatsApp Web build', async () => {
+    const origTimeout = process.env.MEDIA_DOWNLOAD_TIMEOUT_MS;
+    process.env.MEDIA_DOWNLOAD_TIMEOUT_MS = '50';
+    resetInboundMediaDownloads();
+    const adapter = new WhatsAppWebJsAdapter({
+      sessionId: 'media-obs',
+      sessionDataPath: './data/sessions',
+      puppeteer: {},
+    });
+    const runCap = (msg: unknown): Promise<unknown> =>
+      (adapter as unknown as { capInboundMediaFor: (m: unknown) => Promise<unknown> }).capInboundMediaFor(msg);
+    const warn = jest.spyOn(LoggerService.prototype, 'warn').mockImplementation(() => undefined);
+
+    try {
+      // 1. ok
+      pageServing(4);
+      await runCap(understated(runInPage));
+
+      // 2. omitted_cap (pre-gate declared size)
+      await runCap({
+        id: { _serialized: 'M_BIG' },
+        _data: { size: 5000, mimetype: 'video/mp4' },
+        ...onPage(runInPage),
+      });
+
+      // 3. omitted_cap (post-decrypt / in-page cap)
+      pageServing(2000);
+      await runCap(understated(runInPage));
+
+      // 4. omitted_error (two failures on build 2.3000.1 -> summary warning emitted once; one on 2.3000.2 -> emitted again)
+      pageServing(4, { decrypt: () => Promise.reject(new Error('bad media type')) });
+      (g.window as { Debug?: unknown }).Debug = { VERSION: '2.3000.1' };
+      await runCap(understated(runInPage));
+      await runCap(understated(runInPage));
+
+      pageServing(4, { decrypt: () => Promise.reject(new Error('bad media type')) });
+      (g.window as { Debug?: unknown }).Debug = { VERSION: '2.3000.2' };
+      await runCap(understated(runInPage));
+
+      // 5. omitted_timeout
+      jest.useFakeTimers();
+      pageServing(4, {
+        decrypt: opts =>
+          new Promise<ArrayBuffer>((_resolve, reject) => {
+            (opts.signal as AbortSignal).addEventListener('abort', () => reject(new Error('Aborted')), { once: true });
+          }),
+      });
+      const timed = runCap(understated(runInPage));
+      await jest.advanceTimersByTimeAsync(50);
+      await timed;
+      jest.useRealTimers();
+
+      expect(getInboundMediaDownloads()).toEqual({
+        ok: 1,
+        omitted_cap: 2,
+        omitted_error: 3,
+        omitted_timeout: 1,
+      });
+
+      const buildWarnings = warn.mock.calls.filter(
+        ([, ctx]) => (ctx as { action?: string } | undefined)?.action === 'inbound_media_download_build_failure',
+      );
+      expect(buildWarnings).toHaveLength(2);
+      expect(buildWarnings[0][1]).toMatchObject({
+        sessionId: 'media-obs',
+        action: 'inbound_media_download_build_failure',
+        build: '2.3000.1',
+      });
+      expect(buildWarnings[1][1]).toMatchObject({
+        sessionId: 'media-obs',
+        action: 'inbound_media_download_build_failure',
+        build: '2.3000.2',
+      });
+    } finally {
+      jest.useRealTimers();
+      if (origTimeout === undefined) delete process.env.MEDIA_DOWNLOAD_TIMEOUT_MS;
+      else process.env.MEDIA_DOWNLOAD_TIMEOUT_MS = origTimeout;
+    }
+  });
+
+  it('extracts the WhatsApp Web build from multi-line Puppeteer page rejection messages', async () => {
+    const adapter = new WhatsAppWebJsAdapter({
+      sessionId: 'media-multiline',
+      sessionDataPath: './data/sessions',
+      puppeteer: {},
+    });
+    const runCap = (msg: unknown): Promise<unknown> =>
+      (adapter as unknown as { capInboundMediaFor: (m: unknown) => Promise<unknown> }).capInboundMediaFor(msg);
+    const warn = jest.spyOn(LoggerService.prototype, 'warn').mockImplementation(() => undefined);
+    const multiLineErr = new Error(
+      'InvalidMediaFileType: bad type (WhatsApp Web 2.3000.99)\n    at downloadMediaInPage (<anonymous>:12:5)',
+    );
+    const failingPage = jest.fn().mockRejectedValue(multiLineErr);
+    const msg = { id: { _serialized: 'M_ML' }, _data: { size: 10, mimetype: 'video/mp4' }, ...onPage(failingPage) };
+
+    await runCap(msg);
+    await runCap(msg);
+
+    const buildWarnings = warn.mock.calls.filter(
+      ([, ctx]) => (ctx as { action?: string } | undefined)?.action === 'inbound_media_download_build_failure',
+    );
+    expect(buildWarnings).toHaveLength(1);
+    expect(buildWarnings[0][1]).toMatchObject({
+      sessionId: 'media-multiline',
+      action: 'inbound_media_download_build_failure',
+      build: '2.3000.99',
+    });
+  });
+
+  // puppeteer rebuilds a page exception from its class name alone, and WhatsApp Web's classes are minified
+  // (`t: t`), so the page names the rejection itself, with the build it came from.
+  it('names any other download error with its WhatsApp Web build', async () => {
+    const failure = Object.assign(new Error('bad type'), { name: 'InvalidMediaFileType', status: 500 });
+    pageServing(5, { decrypt: () => Promise.reject(failure) });
+    (g.window as { Debug?: unknown }).Debug = { VERSION: '2.3000.1' };
+
+    await expect(downloadMediaInPage({ msgId: 'M1', maxBytes: 1000 })).rejects.toThrow(
+      'InvalidMediaFileType: bad type (WhatsApp Web 2.3000.1)',
+    );
+  });
+
+  // WhatsApp Web rejects with more than errors: a bare string, or an object that carries only a status
+  // (upstream reads e.status === 404), and the operator reads the warning that names it.
+  it.each([
+    ['a bare string', 'download refused', 'download refused (WhatsApp Web 2.3000.1)'],
+    ['an object with only a status', { status: 500 }, 'status 500 (WhatsApp Web 2.3000.1)'],
+    [
+      'an object with a name and a status',
+      { name: 'MediaError', status: 410 },
+      'MediaError: status 410 (WhatsApp Web 2.3000.1)',
+    ],
+    ['nothing at all', undefined, 'unknown rejection (WhatsApp Web 2.3000.1)'],
+  ])('names a rejection that is %s', async (_label, rejection, expected) => {
+    // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+    pageServing(5, { decrypt: () => Promise.reject(rejection) });
+    (g.window as { Debug?: unknown }).Debug = { VERSION: '2.3000.1' };
+
+    await expect(downloadMediaInPage({ msgId: 'M1', maxBytes: 1000 })).rejects.toThrow(expected);
+  });
+
+  // puppeteer ships downloadMediaInPage into the page as Function#toString(), so it can reach nothing of this
+  // module: a constant or helper it closes over resolves in Node, where every test above runs it, and throws
+  // ReferenceError in the page, where every download then fails. The source is compiled from the file with the
+  // project's compiler options and run in a context holding only the page's window and AbortController. The
+  // loaded copy is not used: coverage instruments it with counters the page does not have.
+  function shippedToPage(): typeof downloadMediaInPage {
+    const root = path.join(__dirname, '..', '..', '..');
+    const { config } = ts.readConfigFile(path.join(root, 'tsconfig.json'), name => fs.readFileSync(name, 'utf8')) as {
+      config: { compilerOptions: Record<string, unknown> };
+    };
+    const { options } = ts.convertCompilerOptionsFromJson({ ...config.compilerOptions, module: 'CommonJS' }, root);
+    const file = fs.readFileSync(path.join(__dirname, 'wwebjs-messaging.ts'), 'utf8');
+    const start = file.indexOf('async function downloadMediaInPage');
+    expect(start).toBeGreaterThan(-1);
+    const compiled = ts.transpileModule(file.slice(start, file.indexOf('\n}\n', start) + 2), {
+      compilerOptions: options,
+    }).outputText;
+    // Declared alongside whatever helpers the compiler hoisted, then sent as its own text, as puppeteer does.
+    const declared = vm.runInNewContext(`${compiled}\n;downloadMediaInPage`) as { toString(): string };
+    return vm.runInNewContext(`(${declared.toString()})`, {
+      window: (globalThis as unknown as { window: unknown }).window,
+      AbortController,
+      setTimeout,
+      clearTimeout,
+    }) as typeof downloadMediaInPage;
+  }
+
+  const clip = { mimetype: 'video/mp4', filename: 'clip.mp4' };
+  it.each<[string, number, PageCase, unknown]>([
+    ['a payload within the cap', 3, {}, { ...clip, sizeBytes: 3, data: Buffer.alloc(3).toString('base64') }],
+    ['a payload over the cap', 5000, {}, { ...clip, sizeBytes: 5000, data: '' }],
+    [
+      'unresolved media',
+      3,
+      { stage: 'INIT' },
+      { ...clip, sizeBytes: 3, data: Buffer.alloc(3).toString('base64'), stageAtEntry: 'INIT', via: 'first_fetch' },
+    ],
+    [
+      'a message the page does not hold',
+      3,
+      { msgId: 'M2' },
+      { unavailable: 'no_message', elapsedMs: expect.any(Number) as number },
+    ],
+    [
+      'media the phone is re-uploading',
+      3,
+      { stage: 'REUPLOADING' },
+      { unavailable: 'reuploading', stageAtEntry: 'REUPLOADING', elapsedMs: expect.any(Number) as number },
+    ],
+    [
+      'media whose resolve step fails',
+      3,
+      { stage: 'INIT', resolvedStage: 'ERROR_MISSING' },
+      { ...clip, sizeBytes: 3, data: Buffer.alloc(3).toString('base64'), stageAtEntry: 'INIT', via: 'first_fetch' },
+    ],
+    [
+      'media still fetching after the resolve step',
+      3,
+      { stage: 'INIT', resolvedStage: 'FETCHING' },
+      { ...clip, sizeBytes: 3, data: Buffer.alloc(3).toString('base64'), stageAtEntry: 'INIT', via: 'first_fetch' },
+    ],
+    [
+      'media the server no longer has',
+      3,
+      { decrypt: notFound },
+      { unavailable: 'not_found', stageAtEntry: 'RESOLVED', status: 404, elapsedMs: expect.any(Number) as number },
+    ],
+    [
+      'interactive message resolved via WAWebMmsMediaTypes',
+      3,
+      {
+        msg: {
+          type: 'interactive',
+          mimetype: 'image/jpeg',
+          filename: undefined,
+          interactiveHeader: { mediaType: 'IMAGE' },
+        },
+        getMsgMediaType: () => 'image',
+        decrypt: opts =>
+          opts.type === 'image'
+            ? Promise.resolve(new ArrayBuffer(3))
+            : Promise.reject(new Error(`webMediaType is invalid: ${String(opts.type)}`)),
+      },
+      { mimetype: 'image/jpeg', filename: undefined, sizeBytes: 3, data: Buffer.alloc(3).toString('base64') },
+    ],
+    [
+      'interactive message falling back via mimetype when WAWebMmsMediaTypes is absent',
+      3,
+      {
+        msg: { type: 'interactive', mimetype: 'image/jpeg', filename: undefined },
+        mmsMediaTypesMissing: true,
+        decrypt: opts =>
+          opts.type === 'image'
+            ? Promise.resolve(new ArrayBuffer(3))
+            : Promise.reject(new Error(`webMediaType is invalid: ${String(opts.type)}`)),
+      },
+      { mimetype: 'image/jpeg', filename: undefined, sizeBytes: 3, data: Buffer.alloc(3).toString('base64') },
+    ],
+    [
+      'hsm message falling back via mimetype when WAWebMmsMediaTypes is absent',
+      3,
+      {
+        msg: { type: 'hsm', mimetype: 'video/mp4', filename: undefined },
+        mmsMediaTypesMissing: true,
+        decrypt: opts =>
+          opts.type === 'video'
+            ? Promise.resolve(new ArrayBuffer(3))
+            : Promise.reject(new Error(`webMediaType is invalid: ${String(opts.type)}`)),
+      },
+      { mimetype: 'video/mp4', filename: undefined, sizeBytes: 3, data: Buffer.alloc(3).toString('base64') },
+    ],
+    [
+      'over-cap payload aborted mid-download via onProgress',
+      5000,
+      {
+        decrypt: opts =>
+          new Promise<ArrayBuffer>((resolve, reject) => {
+            const signal = opts.signal as AbortSignal;
+            const onProgress = opts.onProgress as (e: { loaded: number; total: number }) => void;
+            signal.addEventListener('abort', () => reject(new Error('Aborted')), { once: true });
+            onProgress({ loaded: 64, total: 5000 });
+            if (!signal.aborted) resolve(new ArrayBuffer(5000));
+          }),
+      },
+      { ...clip, sizeBytes: 5000, data: '' },
+    ],
+  ])('reaches nothing outside the page when it runs there: %s', async (_case, bytes, page, expected) => {
+    pageServing(bytes, page);
+
+    await expect(shippedToPage()({ msgId: page.msgId ?? 'M1', maxBytes: 1000, timeoutMs: 30_000 })).resolves.toEqual(
+      expected,
+    );
+  });
+
+  it('reaches nothing outside the page when a download fails with any other error', async () => {
+    const failure = Object.assign(new Error('boom'), { status: 500 });
+    pageServing(3, { decrypt: () => Promise.reject(failure) });
+    (g.window as { Debug?: unknown }).Debug = { VERSION: '2.3000.1' };
+
+    await expect(shippedToPage()({ msgId: 'M1', maxBytes: 1000 })).rejects.toThrow(
+      'Error: boom (WhatsApp Web 2.3000.1)',
+    );
+  });
+
+  // downloadMediaInPage keeps the explicit decrypt of whatsapp-web.js 1.34.7's Message#downloadMedia, with the
+  // `mimetype` option current WhatsApp Web builds need, because it measures the decrypted length before encoding.
+  // 1.34.8 replaced that method with a read from WhatsApp Web's own blob cache (WWebJS.resolveMediaBlob), which
+  // has no such measure. The fingerprint pins that upstream function, comments and formatting aside, so a release
+  // that changes how upstream gets at the media fails here and the copy is checked against it again.
+  it('matches the media download of the installed whatsapp-web.js', () => {
+    const squash = (src: string) =>
+      src
+        .replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, '')
+        .replace(/\s+/g, ' ')
+        .replace(/ ?([^\w$ ]) ?/g, '$1')
+        .replace(/,(?=[)}\]])/g, '');
+    const utils = fs.readFileSync(require.resolve('whatsapp-web.js/src/util/Injected/Utils.js'), 'utf8');
+    const start = utils.indexOf('window.WWebJS.resolveMediaBlob = async');
+    const resolveMediaBlob = squash(utils.slice(start, utils.indexOf('\n    };\n', start)));
+
+    expect(start).toBeGreaterThan(-1);
+    expect(createHash('sha256').update(resolveMediaBlob).digest('hex')).toBe(
+      'a86f35cd071c58efa582f02eac750b1353458f728a460c5e363a36f8c64f924f',
+    );
+    // The one page helper the copy still shares with upstream.
+    expect(utils).toContain('window.WWebJS.arrayBufferToBase64Async = ');
   });
 });
 
@@ -4707,7 +8651,7 @@ describe('WhatsAppWebJsAdapter inbound media concurrency (slot held until the re
  * The send contract when whatsapp-web.js cannot hand back a usable message (#757).
  *
  * `Client.sendMessage` RESOLVES with `undefined` rather than throwing, collapsing two opposite outcomes
- * into one value (`Client.js:1558`), and its typings claim `Promise<Message>` — so nothing upstream of
+ * into one value (the end of `Client.sendMessage`), and its typings claim `Promise<Message>` — so nothing upstream of
  * these tests catches a regression here.
  */
 describe('WhatsAppWebJsAdapter send-result contract', () => {
@@ -4724,11 +8668,13 @@ describe('WhatsAppWebJsAdapter send-result contract', () => {
     // reported as success. A false negative is retryable; a 201 for a message that never left is not.
     const sendMessage = jest.fn().mockResolvedValue(undefined);
 
-    await expect(readyAdapter({ sendMessage }).sendTextMessage('621@c.us', 'hi')).rejects.toThrow(
+    await expect(readyAdapter({ sendMessage }).sendTextMessage('6281200000001@c.us', 'hi')).rejects.toThrow(
       /may not have been delivered/,
     );
     // Regression guard: the old code dereferenced `msg.id` and surfaced an opaque TypeError instead.
-    await expect(readyAdapter({ sendMessage }).sendTextMessage('621@c.us', 'hi')).rejects.not.toThrow(TypeError);
+    await expect(readyAdapter({ sendMessage }).sendTextMessage('6281200000001@c.us', 'hi')).rejects.not.toThrow(
+      TypeError,
+    );
   });
 
   it('returns the empty no-id sentinel when the message exists but its id is unreadable', async () => {
@@ -4736,7 +8682,7 @@ describe('WhatsAppWebJsAdapter send-result contract', () => {
     // unknown" — the shape a future WhatsApp Web re-mangle of `$1` would produce. Never fabricate one.
     const sendMessage = jest.fn().mockResolvedValue({ id: { someFutureName: 'x' }, timestamp: 1700000000 });
 
-    const res = await readyAdapter({ sendMessage }).sendTextMessage('621@c.us', 'hi');
+    const res = await readyAdapter({ sendMessage }).sendTextMessage('6281200000001@c.us', 'hi');
 
     expect(res).toEqual({ id: '', timestamp: 1700000000 });
   });
@@ -4744,7 +8690,7 @@ describe('WhatsAppWebJsAdapter send-result contract', () => {
   it('reads a renamed $1 id when the dependency has not normalized it', async () => {
     const sendMessage = jest.fn().mockResolvedValue({ id: { $1: 'true_621@c.us_ABC' }, timestamp: 1700000001 });
 
-    const res = await readyAdapter({ sendMessage }).sendTextMessage('621@c.us', 'hi');
+    const res = await readyAdapter({ sendMessage }).sendTextMessage('6281200000001@c.us', 'hi');
 
     expect(res).toEqual({ id: 'true_621@c.us_ABC', timestamp: 1700000001 });
   });
@@ -4754,7 +8700,7 @@ describe('WhatsAppWebJsAdapter send-result contract', () => {
       .fn()
       .mockResolvedValue({ id: { _serialized: 'true_621@c.us_XYZ' }, timestamp: 1700000002 });
 
-    const res = await readyAdapter({ sendMessage }).sendTextMessage('621@c.us', 'hi');
+    const res = await readyAdapter({ sendMessage }).sendTextMessage('6281200000001@c.us', 'hi');
 
     expect(res).toEqual({ id: 'true_621@c.us_XYZ', timestamp: 1700000002 });
   });
@@ -4775,7 +8721,7 @@ describe('WhatsAppWebJsAdapter message_ack (unreadable id)', () => {
     (adapter as unknown as { client: unknown }).client = client;
     const onMessageAck = jest.fn();
     (adapter as unknown as { callbacks: unknown }).callbacks = { onMessageAck };
-    (adapter as unknown as { setupEventHandlers: () => void }).setupEventHandlers();
+    (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.setupEventHandlers();
     return { onMessageAck, client };
   };
 
@@ -4784,7 +8730,26 @@ describe('WhatsAppWebJsAdapter message_ack (unreadable id)', () => {
 
     client.emit('message_ack', { id: { _serialized: 'ACKED_MSG' } }, 3);
 
-    expect(onMessageAck).toHaveBeenCalledWith('ACKED_MSG', expect.any(String));
+    expect(onMessageAck).toHaveBeenCalledWith('ACKED_MSG', expect.any(String), undefined);
+  });
+
+  it('derives the acked message chat as Message._getChatId does', () => {
+    // Acks ride outbound messages, so the chat is the recipient, in a group and in a 1:1 chat alike.
+    const { onMessageAck, client } = wireAckHandler();
+
+    client.emit(
+      'message_ack',
+      { id: { _serialized: 'ACKED_OUT' }, fromMe: true, from: 'me@c.us', to: '120363000@g.us' },
+      3,
+    );
+    client.emit(
+      'message_ack',
+      { id: { _serialized: 'ACKED_DM' }, fromMe: true, from: 'me@c.us', to: '6281200000001@c.us' },
+      2,
+    );
+
+    expect(onMessageAck).toHaveBeenCalledWith('ACKED_OUT', expect.any(String), '120363000@g.us');
+    expect(onMessageAck).toHaveBeenCalledWith('ACKED_DM', expect.any(String), '6281200000001@c.us');
   });
 
   it('reads a renamed `$1` id when the dependency has not normalized it', () => {
@@ -4794,7 +8759,7 @@ describe('WhatsAppWebJsAdapter message_ack (unreadable id)', () => {
 
     client.emit('message_ack', { id: { $1: 'ACKED_RENAMED' } }, 3);
 
-    expect(onMessageAck).toHaveBeenCalledWith('ACKED_RENAMED', expect.any(String));
+    expect(onMessageAck).toHaveBeenCalledWith('ACKED_RENAMED', expect.any(String), undefined);
   });
 
   it('drops an ack whose id cannot be read instead of passing undefined on', () => {
@@ -4806,35 +8771,6 @@ describe('WhatsAppWebJsAdapter message_ack (unreadable id)', () => {
     client.emit('message_ack', { id: { someFutureName: 'x' } }, 3);
 
     expect(onMessageAck).not.toHaveBeenCalled();
-  });
-});
-
-describe('WhatsAppWebJsAdapter createGroup (not available on this engine)', () => {
-  const readyAdapter = (client: unknown): WhatsAppWebJsAdapter => {
-    const adapter = new WhatsAppWebJsAdapter({ sessionId: 's', sessionDataPath: './data/sessions', puppeteer: {} });
-    (adapter as unknown as { status: EngineStatus }).status = EngineStatus.READY;
-    (adapter as unknown as { client: unknown }).client = client;
-    return adapter;
-  };
-
-  // The library's own method is typed and present, so the only thing that shows it cannot work is a
-  // live call: its injected evaluate reaches a WhatsApp Web internal with no `findImpl`
-  // (`Client.js:2325`), which reached callers as a bare 500. Measured on two builds — one
-  // auto-resolved, one pinned — so this is a library limitation, not registry pin drift.
-  it('throws EngineNotSupportedError instead of calling the library', async () => {
-    const createGroup = jest.fn();
-
-    await expect(readyAdapter({ createGroup }).createGroup('team', ['628123456789@c.us'])).rejects.toBeInstanceOf(
-      EngineNotSupportedError,
-    );
-    // The point of the demotion: the caller gets a 501 and the broken page call is never made.
-    expect(createGroup).not.toHaveBeenCalled();
-  });
-
-  it('refuses before the engine is ready, like every other guarded method', async () => {
-    const adapter = new WhatsAppWebJsAdapter({ sessionId: 's', sessionDataPath: './data/sessions', puppeteer: {} });
-
-    await expect(adapter.createGroup('team', ['628123456789@c.us'])).rejects.toBeDefined();
   });
 });
 
@@ -4865,7 +8801,7 @@ describe('WhatsAppWebJsAdapter puppeteer death detection (browser/page silent de
     (adapter as unknown as { callbacks: unknown }).callbacks = { onDisconnected };
     (adapter as unknown as { status: EngineStatus }).status = overrides.status ?? EngineStatus.READY;
     (adapter as unknown as { tearingDown: boolean }).tearingDown = overrides.tearingDown ?? false;
-    (adapter as unknown as { attachPuppeteerLifecycleListeners: () => void }).attachPuppeteerLifecycleListeners();
+    (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.attachPuppeteerLifecycleListeners();
     return { adapter, client, onDisconnected };
   };
 
@@ -4970,6 +8906,22 @@ describe('WhatsAppWebJsAdapter.probeLiveness (session watchdog probe)', () => {
     await expect(adapter.probeLiveness()).resolves.toBe(false);
   });
 
+  it('asks the page when the session awaits operator action, so the watchdog can tell a live page from a dead one', async () => {
+    // The watchdog probes ACTION_REQUIRED observe-only; a probe that never asked reported "dead" for a
+    // healthy page and could never report the recovery.
+    const alive = adapterWith(
+      { getState: jest.fn().mockResolvedValue(WAState.CONNECTED) },
+      EngineStatus.ACTION_REQUIRED,
+    );
+    const gone = adapterWith(
+      { getState: jest.fn().mockRejectedValue(new Error('Target closed')) },
+      EngineStatus.ACTION_REQUIRED,
+    );
+
+    await expect(alive.probeLiveness()).resolves.toBe(true);
+    await expect(gone.probeLiveness()).resolves.toBe(false);
+  });
+
   it('resolves false without touching the client when the adapter is not READY', async () => {
     const getState = jest.fn();
     const adapter = adapterWith({ getState }, EngineStatus.AUTHENTICATING);
@@ -5032,8 +8984,8 @@ describe('WhatsAppWebJsAdapter navigation re-inject grace (#1081)', () => {
     (adapter as unknown as { callbacks: unknown }).callbacks = {};
     (adapter as unknown as { status: EngineStatus }).status = EngineStatus.READY;
     // Mirror the real init order: event handlers first, puppeteer listeners after initialize().
-    (adapter as unknown as { setupEventHandlers: () => void }).setupEventHandlers();
-    (adapter as unknown as { attachPuppeteerLifecycleListeners: () => void }).attachPuppeteerLifecycleListeners();
+    (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.setupEventHandlers();
+    (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.attachPuppeteerLifecycleListeners();
     return { adapter, client };
   };
 
@@ -5115,7 +9067,7 @@ describe('WhatsAppWebJsAdapter navigation re-inject grace (#1081)', () => {
     const { adapter, client } = wireAdapter();
 
     client.pupPage.emit('framenavigated', navFrame());
-    (adapter as unknown as { status: EngineStatus }).status = EngineStatus.ACTION_REQUIRED;
+    (adapter as unknown as { status: EngineStatus }).status = EngineStatus.DISCONNECTED;
 
     await expect(adapter.probeLiveness()).resolves.toBe(false);
     expect(client.getState).not.toHaveBeenCalled();
@@ -5157,6 +9109,53 @@ describe('WhatsAppWebJsAdapter navigation re-inject grace (#1081)', () => {
     await expect(adapter.probeLiveness()).resolves.toBe(true);
   });
 
+  it.each([false, true])('keeps a newer navigation after an older probe settles; previous=%s', async previous => {
+    jest.useFakeTimers();
+    const { adapter, client } = wireAdapter();
+    if (previous) client.pupPage.emit('framenavigated', navFrame());
+    let resolve!: (state: WAState) => void;
+    client.getState.mockReturnValueOnce(
+      new Promise<WAState>(done => {
+        resolve = done;
+      }),
+    );
+    const probe = adapter.probeLiveness();
+    client.pupPage.emit('framenavigated', navFrame());
+    resolve(WAState.CONNECTED);
+    await expect(probe).resolves.toBe(true);
+    await expect(adapter.getChats()).rejects.toBeInstanceOf(EngineNotReadyError);
+  });
+
+  it('keeps a newer recovery episode when overlapping probes settle out of order', async () => {
+    jest.useFakeTimers();
+    const { adapter, client } = wireAdapter();
+    let first!: (state: WAState) => void;
+    let second!: (state: WAState) => void;
+    client.getState
+      .mockReturnValueOnce(
+        new Promise<WAState>(done => {
+          first = done;
+        }),
+      )
+      .mockReturnValueOnce(
+        new Promise<WAState>(done => {
+          second = done;
+        }),
+      );
+    const older = adapter.probeLiveness();
+    client.pupPage.emit('framenavigated', navFrame());
+    const current = adapter.probeLiveness();
+    second(WAState.CONNECTED);
+    await expect(current).resolves.toBe(true);
+    const lifecycle = (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle;
+    expect(lifecycle.isInNavigationReinjectWindow()).toBe(false);
+    client.pupPage.emit('framenavigated', navFrame());
+    first(WAState.CONNECTED);
+    await expect(older).resolves.toBe(true);
+    expect(lifecycle.isInNavigationReinjectWindow()).toBe(true);
+    await expect(adapter.getChats()).rejects.toBeInstanceOf(EngineNotReadyError);
+  });
+
   it('does not report a transport-matching error as death inside the window (in-flight race)', () => {
     const { adapter, client } = wireAdapter();
     const report = (adapter as unknown as { reportIfPageTransportError: (e: unknown, c: string) => void })
@@ -5170,6 +9169,96 @@ describe('WhatsAppWebJsAdapter navigation re-inject grace (#1081)', () => {
     );
 
     expect(adapter.getStatus()).toBe(EngineStatus.READY);
+  });
+
+  describe('a call the reload kills while it runs, before the window is stamped', () => {
+    // What CDP answers for a call running when the page navigates, passed on by puppeteer with its prefix. The
+    // navigation itself is dispatched on a later turn, so the call's catch runs before the window exists.
+    const IN_FLIGHT = 'Protocol error (Runtime.callFunctionOn): Execution context was destroyed.';
+    const GROUP = '120363000000000000@g.us';
+
+    const wire = (overrides: Record<string, jest.Mock>) => {
+      const onDisconnected = jest.fn();
+      const { adapter, client } = wireAdapter(overrides as Partial<NavFakeClient>);
+      (adapter as unknown as { callbacks: unknown }).callbacks = { onDisconnected };
+      const navigateLater = async (): Promise<void> => {
+        await new Promise(resolve => setImmediate(resolve));
+        client.pupPage.emit('framenavigated', navFrame());
+      };
+      return { adapter, client, onDisconnected, navigateLater };
+    };
+
+    it('answers a read with the reload 409 and keeps the session ready', async () => {
+      const { adapter, onDisconnected, navigateLater } = wire({
+        getNumberId: jest.fn().mockRejectedValue(new Error(IN_FLIGHT)),
+      });
+
+      await expect(adapter.getNumberId('628123456789')).rejects.toEqual(
+        expect.objectContaining({
+          message: PAGE_RELOADING_MESSAGE,
+          response: expect.objectContaining({ code: 'ENGINE_PAGE_RELOADING', retryAfterSeconds: 5 }) as unknown,
+        }),
+      );
+      await navigateLater();
+
+      expect(adapter.getStatus()).toBe(EngineStatus.READY);
+      expect(onDisconnected).not.toHaveBeenCalled();
+    });
+
+    it('answers a send that dies that way as one that may have gone out, and keeps the session ready', async () => {
+      const { adapter, onDisconnected, navigateLater } = wire({
+        sendMessage: jest.fn().mockRejectedValue(new Error(IN_FLIGHT)),
+      });
+
+      await expect(adapter.sendTextMessage(GROUP, 'hi')).rejects.toThrow(PAGE_RELOADED_DURING_SEND_MESSAGE);
+      await navigateLater();
+
+      expect(adapter.getStatus()).toBe(EngineStatus.READY);
+      expect(onDisconnected).not.toHaveBeenCalled();
+    });
+
+    it('answers a reply whose quoted message read dies that way with the reload 409', async () => {
+      const { adapter, onDisconnected, navigateLater } = wire({
+        getChatById: jest.fn().mockRejectedValue(new Error(IN_FLIGHT)),
+      });
+
+      const error = await adapter.replyToMessage(GROUP, 'Q1', 'hi').catch((e: unknown) => e);
+      expect(error).toEqual(
+        expect.objectContaining({
+          message: PAGE_RELOADING_MESSAGE,
+          response: expect.objectContaining({ code: 'ENGINE_PAGE_RELOADING', retryAfterSeconds: 5 }) as unknown,
+        }),
+      );
+      // Nothing was sent, so a keyed send frees its key for the retry the 409 asks for.
+      expect(provesNothingSent(error)).toBe(true);
+      await navigateLater();
+
+      expect(adapter.getStatus()).toBe(EngineStatus.READY);
+      expect(onDisconnected).not.toHaveBeenCalled();
+    });
+
+    it('still reports the session dead when the page then closes', async () => {
+      const { adapter, client, onDisconnected } = wire({
+        getNumberId: jest.fn().mockRejectedValue(new Error(IN_FLIGHT)),
+      });
+
+      await expect(adapter.getNumberId('628123456789')).rejects.toBeInstanceOf(EngineNotReadyError);
+      client.pupPage.emit('close');
+
+      expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED);
+      expect(onDisconnected).toHaveBeenCalledWith('Page closed');
+    });
+
+    it('still reports a closed target as a death', async () => {
+      const { adapter, onDisconnected } = wire({
+        getNumberId: jest.fn().mockRejectedValue(new Error('Protocol error (Runtime.callFunctionOn): Target closed')),
+      });
+
+      await expect(adapter.getNumberId('628123456789')).rejects.toBeInstanceOf(EngineTransportError);
+
+      expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED);
+      expect(onDisconnected).toHaveBeenCalledWith('Page transport error during getNumberId');
+    });
   });
 
   it('reports a transport-matching error as death again once the window expired', () => {
@@ -5186,20 +9275,23 @@ describe('WhatsAppWebJsAdapter navigation re-inject grace (#1081)', () => {
   });
 
   it('answers engine operations with a retryable 409 while the page is re-injecting', async () => {
-    const getChats = jest.fn();
-    const { adapter, client } = wireAdapter({ getChats });
+    const { adapter, client } = wireAdapter();
+    const evaluate = jest.fn().mockResolvedValue([]);
+    (client.pupPage as unknown as { evaluate: jest.Mock }).evaluate = evaluate;
 
     client.pupPage.emit('framenavigated', navFrame());
 
     await expect(adapter.getChats()).rejects.toBeInstanceOf(EngineNotReadyError);
     await expect(adapter.getChats()).rejects.toThrow(/reload/i);
-    expect(getChats).not.toHaveBeenCalled();
+    // The one read is the adapter's own, asking at the navigation whether the page kept its helpers. Neither
+    // refused operation reached the page.
+    expect(evaluate).toHaveBeenCalledTimes(1);
   });
 
   it('lets engine operations through again once the window has expired', async () => {
     jest.useFakeTimers();
-    const getChats = jest.fn().mockResolvedValue([]);
-    const { adapter, client } = wireAdapter({ getChats });
+    const { adapter, client } = wireAdapter();
+    (client.pupPage as unknown as { evaluate: jest.Mock }).evaluate = jest.fn().mockResolvedValue([]);
 
     client.pupPage.emit('framenavigated', navFrame());
     jest.setSystemTime(Date.now() + NAVIGATION_REINJECT_GRACE_MS);
@@ -5342,10 +9434,10 @@ describe('WhatsAppWebJsAdapter orphaned Chromium sweep (pre-launch)', () => {
 
   it('does not mutate the caller-owned puppeteer args array shared across sessions', async () => {
     // Every adapter receives the SAME array instance — ConfigService.get() returns a live reference
-    // into the cached config tree, via the plugin path (engine/builtin/whatsapp-web-js) and the
-    // factory fallback alike. Appending in place therefore rewrites global config for the rest of
-    // the process lifetime, leaking one session's flags (proxy, session marker) into every later
-    // launch. Without the defensive copy this assertion sees both session markers accumulate.
+    // into the cached config tree, via the plugin path (engine/builtin/whatsapp-web-js). Appending
+    // in place therefore rewrites global config for the rest of the process lifetime, leaking one
+    // session's flags (proxy, session marker) into every later launch. Without the defensive copy
+    // this assertion sees both session markers accumulate.
     const sharedArgs = ['--no-sandbox'];
     const argsFor = async (sessionId: string): Promise<string[] | undefined> => {
       const adapter = new WhatsAppWebJsAdapter({
@@ -5366,6 +9458,39 @@ describe('WhatsAppWebJsAdapter orphaned Chromium sweep (pre-launch)', () => {
     // The cross-session leak that let a restart of sess-a SIGKILL sess-b's live browser: the sweep
     // substring-matches this marker against the full `ps` command line.
     expect(argsB).not.toContain('--openwa-session=sess-a');
+  });
+
+  describe('the browser locale', () => {
+    const argsWith = async (args: unknown): Promise<string[] | undefined> => {
+      const adapter = new WhatsAppWebJsAdapter({
+        sessionId: SESSION_ID,
+        sessionDataPath: './data/sessions',
+        puppeteer: { args: args as string[] },
+      });
+      await adapter.initialize({});
+      return (adapter as unknown as { client: { options: { puppeteer?: { args?: string[] } } } }).client.options
+        .puppeteer?.args;
+    };
+
+    it('is pinned on configured args as it is on the defaults', async () => {
+      const args = await argsWith(['--no-sandbox']);
+
+      expect(args).toEqual(expect.arrayContaining(['--no-sandbox', `--lang=${PINNED_BROWSER_LOCALE}`]));
+    });
+
+    it('keeps a locale the configured args already set', async () => {
+      const args = await argsWith(['--no-sandbox', '--lang=pt-BR']);
+
+      expect(args).toContain('--lang=pt-BR');
+      expect(args).not.toContain(`--lang=${PINNED_BROWSER_LOCALE}`);
+    });
+
+    it('falls back to the pinned defaults when the configured args are not a list', async () => {
+      const args = await argsWith('--no-sandbox');
+
+      expect(args).toEqual(expect.arrayContaining([...DEFAULT_PUPPETEER_ARGS, `--lang=${PINNED_BROWSER_LOCALE}`]));
+      expect(args).not.toContain('-');
+    });
   });
 
   it('SIGKILLs a Chromium process carrying this session marker and logs the sweep', async () => {
@@ -5541,23 +9666,294 @@ describe('WhatsAppWebJsAdapter page transport error detection (wedged page fast-
     },
   );
 
-  it('detects a transport error from a getter too (getContacts)', async () => {
-    const getContacts = jest.fn().mockRejectedValue(new Error('Protocol error: Target closed'));
-    const { adapter, onDisconnected } = readyAdapter({ getContacts });
+  it('converts a transport error from a getter into a 503 (getContacts)', async () => {
+    // #1501: getContacts now reads via pupPage.evaluate(readLeanContacts) so the liveness probe is
+    // not starved; a dead page rejects the evaluate the same way client.getContacts() used to.
+    const evaluate = jest.fn().mockRejectedValue(new Error('Protocol error: Target closed'));
+    const { adapter, onDisconnected } = readyAdapter({ pupPage: { evaluate } });
 
-    await expect(adapter.getContacts()).rejects.toThrow('Protocol error: Target closed');
-
-    expect(onDisconnected).toHaveBeenCalledTimes(1);
+    await expect(adapter.getContacts()).rejects.toBeInstanceOf(EngineTransportError);
     expect(onDisconnected).toHaveBeenCalledWith('Page transport error during getContacts');
-    expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED);
+  });
+
+  // #1476: a raw wwebjs contact carries its wid under `_serialized` or, on a renamed WA Web build,
+  // under `$1` (see readWid). Both shapes must map to the same library-agnostic Contact.
+  it('maps both the `_serialized` and the renamed `$1` id shapes in getContacts', async () => {
+    const raw = [
+      {
+        id: { _serialized: '111@c.us' },
+        name: 'Alice',
+        pushname: 'Ally',
+        number: '111',
+        isMyContact: true,
+        isBlocked: false,
+      },
+      { id: { $1: '222@c.us' }, name: 'Bob', pushname: 'Bobby', number: '222', isMyContact: false, isBlocked: true },
+    ];
+    const evaluate = jest.fn().mockResolvedValue({ rows: raw, failed: 0 });
+    const { adapter } = readyAdapter({ pupPage: { evaluate } });
+
+    await expect(adapter.getContacts()).resolves.toEqual([
+      { id: '111@c.us', name: 'Alice', pushName: 'Ally', number: '111', isMyContact: true, isBlocked: false },
+      { id: '222@c.us', name: 'Bob', pushName: 'Bobby', number: '222', isMyContact: false, isBlocked: true },
+    ]);
+    // The whole address book is read in a single in-page walk, not re-fetched per page.
+    expect(evaluate).toHaveBeenCalledTimes(1);
+  });
+
+  // A contact migrated to privacy-id addressing is two WhatsApp Web records, its LID and its phone.
+  // whatsapp-web.js answers the LID record under the phone id (a plain string, the model's `phoneNumber`)
+  // but leaves `number` at the LID's digits, so the phone id came back twice, once with the wrong number.
+  const lidRecord = {
+    id: '628111@c.us',
+    pushname: 'Ally',
+    number: '262813461250071',
+    isMyContact: false,
+    isBlocked: false,
+  };
+  const phoneRecord = {
+    id: { _serialized: '628111@c.us' },
+    name: 'Alice',
+    number: '628111',
+    isMyContact: true,
+    isBlocked: false,
+  };
+
+  it.each([
+    ['the LID record first', [lidRecord, phoneRecord]],
+    ['the phone record first', [phoneRecord, lidRecord]],
+  ])('lists a contact held as a LID and a phone record once, with its phone as number (%s)', async (_order, rows) => {
+    const evaluate = jest.fn().mockResolvedValue({ rows, failed: 0 });
+    const { adapter } = readyAdapter({ pupPage: { evaluate } });
+
+    await expect(adapter.getContacts()).resolves.toEqual([
+      { id: '628111@c.us', name: 'Alice', pushName: 'Ally', number: '628111', isMyContact: true, isBlocked: false },
+    ]);
+  });
+
+  it('keeps a folded contact where its first copy was, and a block on either copy survives', async () => {
+    const other = { id: { _serialized: '999@c.us' }, name: 'Zed', number: '999', isMyContact: true, isBlocked: false };
+    const evaluate = jest.fn().mockResolvedValue({
+      rows: [lidRecord, other, { ...phoneRecord, isBlocked: true }],
+      failed: 0,
+    });
+    const { adapter } = readyAdapter({ pupPage: { evaluate } });
+
+    const contacts = await adapter.getContacts();
+
+    expect(contacts.map(c => c.id)).toEqual(['628111@c.us', '999@c.us']);
+    expect(contacts[0].isBlocked).toBe(true);
+  });
+
+  it('leaves a LID with no known phone under its @lid id and the number WhatsApp Web gave', async () => {
+    const unresolved = {
+      id: { _serialized: '262813461250071@lid' },
+      number: '262813461250071',
+      isMyContact: false,
+      isBlocked: false,
+    };
+    const evaluate = jest.fn().mockResolvedValue({ rows: [unresolved], failed: 0 });
+    const { adapter } = readyAdapter({ pupPage: { evaluate } });
+
+    await expect(adapter.getContacts()).resolves.toEqual([
+      { id: '262813461250071@lid', number: '262813461250071', isMyContact: false, isBlocked: false },
+    ]);
+  });
+
+  it('getContactById gives a contact answered under its phone id that phone as number', async () => {
+    const getContactById = jest.fn().mockResolvedValue({ ...lidRecord, name: 'Alice', isMyContact: true });
+    const { adapter } = readyAdapter({ getContactById });
+
+    await expect(adapter.getContactById('262813461250071@lid')).resolves.toEqual({
+      id: '628111@c.us',
+      name: 'Alice',
+      pushName: 'Ally',
+      number: '628111',
+      isMyContact: true,
+      isBlocked: false,
+    });
+  });
+
+  // #1476: an entry with no readable wid under either name (a shape wwebjs itself sometimes returns)
+  // must not reject the whole address book — it is dropped and counted instead.
+  it('skips a contact with no readable id and counts it in the warn log, keeping the rest', async () => {
+    const good1 = { id: { _serialized: '111@c.us' }, name: 'Alice', number: '111' };
+    const unreadable = { id: {}, name: 'Ghost', number: '000' };
+    const good2 = { id: { $1: '222@c.us' }, name: 'Bob', number: '222' };
+    const evaluate = jest.fn().mockResolvedValue({ rows: [good1, unreadable, good2], failed: 0 });
+    const { adapter } = readyAdapter({ pupPage: { evaluate } });
+    const logger = (adapter as unknown as { logger: { warn: (m: string) => void } }).logger;
+    const warnSpy = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+
+    const contacts = await adapter.getContacts();
+
+    expect(contacts.map(c => c.id)).toEqual(['111@c.us', '222@c.us']);
+    expect(warnSpy).toHaveBeenCalledWith('Skipped 1 contact(s) without a serialized id');
+  });
+
+  // #1720: a contact model WhatsApp Web cannot read is skipped in-page; the rest of the address
+  // book still answers, and the count and first error reach one warn line.
+  it('keeps the readable contacts when WhatsApp Web could not read some, and warns once', async () => {
+    const good = { id: { _serialized: '111@c.us' }, name: 'Alice', number: '111' };
+    const evaluate = jest.fn().mockResolvedValue({
+      rows: [good],
+      failed: 2,
+      firstError: 'getAlternateUserWid - Invalid get call using deviceWid',
+    });
+    const { adapter, onDisconnected } = readyAdapter({ pupPage: { evaluate } });
+    const logger = (adapter as unknown as { logger: { warn: (m: string, c?: unknown) => void } }).logger;
+    const warnSpy = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+
+    const contacts = await adapter.getContacts();
+
+    expect(contacts.map(c => c.id)).toEqual(['111@c.us']);
+    expect(warnSpy).toHaveBeenCalledWith('Skipped 2 contact(s) WhatsApp Web could not read', {
+      error: 'getAlternateUserWid - Invalid get call using deviceWid',
+    });
+    expect(onDisconnected).not.toHaveBeenCalled();
+  });
+
+  // When no model at all could be read, the page is broken as a whole; an empty 200 would read as an
+  // address book with every contact deleted, so the failure still reaches the caller.
+  it('fails the read when WhatsApp Web could not read any contact', async () => {
+    const evaluate = jest.fn().mockResolvedValue({ rows: [], failed: 3, firstError: 'x is not a function' });
+    const { adapter, onDisconnected } = readyAdapter({ pupPage: { evaluate } });
+    const logger = (adapter as unknown as { logger: { error: (m: string) => void } }).logger;
+    const errorSpy = jest.spyOn(logger, 'error').mockImplementation(() => undefined);
+    const reason =
+      'WhatsApp Web could not read any unblocked contact (3 failed, 0 without an id, 0 blocked read): x is not a function';
+
+    const failure = adapter.getContacts();
+    await expect(failure).rejects.toThrow(reason);
+    // The documented 500 carries its reason: a bare Error would answer Nest's context-free one.
+    await expect(failure).rejects.toBeInstanceOf(InternalServerErrorException);
+    // Nest does not log an HttpException, so the page-wide failure needs its own server log line.
+    expect(errorSpy).toHaveBeenCalledWith(reason);
+    expect(onDisconnected).not.toHaveBeenCalled();
+  });
+
+  // Models that failed plus rows that came back without a readable id leave nothing to list: the
+  // same page-wide failure, not an empty address book.
+  it('fails the read when the only rows left after a partial failure have no readable id', async () => {
+    const evaluate = jest.fn().mockResolvedValue({ rows: [{ id: {}, number: '1' }], failed: 2, firstError: 'boom' });
+    const { adapter } = readyAdapter({ pupPage: { evaluate } });
+
+    await expect(adapter.getContacts()).rejects.toThrow(
+      'WhatsApp Web could not read any unblocked contact (2 failed, 1 without an id, 0 blocked read): boom',
+    );
+  });
+
+  it('fails the read when no row at all has a readable id', async () => {
+    const evaluate = jest.fn().mockResolvedValue({ rows: [{ id: {} }, { id: {} }], failed: 0 });
+    const { adapter } = readyAdapter({ pupPage: { evaluate } });
+
+    await expect(adapter.getContacts()).rejects.toThrow(
+      'WhatsApp Web could not read any unblocked contact (0 failed, 2 without an id, 0 blocked read)',
+    );
+  });
+
+  // getContactModel calls getAlternateUserWid only for an unblocked contact, so a build that breaks
+  // that call still reads every blocked row. Blocked survivors alone say nothing about the rest.
+  it('fails the read when only blocked contacts survive a failure', async () => {
+    const blocked = { id: { _serialized: '9@c.us' }, number: '9', isBlocked: true };
+    const evaluate = jest.fn().mockResolvedValue({
+      rows: [blocked],
+      failed: 499,
+      firstError: 'getAlternateUserWid - Invalid get call using deviceWid',
+    });
+    const { adapter, onDisconnected } = readyAdapter({ pupPage: { evaluate } });
+
+    await expect(adapter.getContacts()).rejects.toThrow(
+      'WhatsApp Web could not read any unblocked contact (499 failed, 0 without an id, 1 blocked read): ' +
+        'getAlternateUserWid - Invalid get call using deviceWid',
+    );
+    expect(onDisconnected).not.toHaveBeenCalled();
+  });
+
+  it('keeps a blocked-only address book when nothing failed, and an empty one', async () => {
+    const blocked = { id: { _serialized: '9@c.us' }, number: '9', isBlocked: true };
+    const evaluate = jest
+      .fn()
+      .mockResolvedValueOnce({ rows: [blocked], failed: 0 })
+      .mockResolvedValueOnce({ rows: [], failed: 0 });
+    const { adapter } = readyAdapter({ pupPage: { evaluate } });
+
+    await expect(adapter.getContacts()).resolves.toEqual([expect.objectContaining({ id: '9@c.us', isBlocked: true })]);
+    await expect(adapter.getContacts()).resolves.toEqual([]);
+  });
+
+  // The #1720 shape at scale: a single device-scoped wid among ordinary contacts still answers.
+  it('keeps the readable unblocked contacts when one of many could not be read', async () => {
+    const rows = Array.from({ length: 499 }, (_, i) => ({ id: { _serialized: `${i}@c.us` }, number: String(i) }));
+    const evaluate = jest.fn().mockResolvedValue({ rows, failed: 1, firstError: 'x' });
+    const { adapter } = readyAdapter({ pupPage: { evaluate } });
+
+    await expect(adapter.getContacts()).resolves.toHaveLength(499);
+  });
+
+  // A walk over a large address book that outruns Puppeteer's per-command budget got no answer: a
+  // 503 the client retries, not a bare 500, and not a death.
+  it('answers a protocol timeout on the contact walk with a 503 and reports no death', async () => {
+    const evaluate = jest
+      .fn()
+      .mockRejectedValue(
+        new Error(
+          "Runtime.callFunctionOn timed out. Increase the 'protocolTimeout' setting in launch/connect calls for a higher timeout if needed.",
+        ),
+      );
+    const { adapter, onDisconnected } = readyAdapter({ pupPage: { evaluate } });
+
+    await expect(adapter.getContacts()).rejects.toBeInstanceOf(EngineTransportError);
+    expect(onDisconnected).not.toHaveBeenCalled();
+    expect(adapter.getStatus()).toBe(EngineStatus.READY);
+  });
+
+  // A rejection that carries no transport-death signature is an ordinary failure, not a dead page —
+  // it must reach the caller unchanged and leave the session READY, unlike the 503 case above.
+  it('propagates a non-transport rejection from getContacts untouched and leaves the session READY', async () => {
+    const evaluate = jest.fn().mockRejectedValue(new Error('Evaluation failed: TypeError: x is not a function'));
+    const { adapter, onDisconnected } = readyAdapter({ pupPage: { evaluate } });
+
+    await expect(adapter.getContacts()).rejects.toThrow('Evaluation failed: TypeError: x is not a function');
+
+    expect(onDisconnected).not.toHaveBeenCalled();
+    expect(adapter.getStatus()).toBe(EngineStatus.READY);
+  });
+
+  it('getContactById maps the renamed `$1` id shape too', async () => {
+    const getContactById = jest.fn().mockResolvedValue({
+      id: { $1: '6283330000@c.us' },
+      name: 'Cara',
+      pushname: 'C',
+      number: '6283330000',
+      isMyContact: true,
+      isBlocked: false,
+    });
+    const { adapter } = readyAdapter({ getContactById });
+
+    await expect(adapter.getContactById('6283330000@c.us')).resolves.toEqual({
+      id: '6283330000@c.us',
+      name: 'Cara',
+      pushName: 'C',
+      number: '6283330000',
+      isMyContact: true,
+      isBlocked: false,
+    });
+  });
+
+  it('getContactById returns null for an entry with no readable id', async () => {
+    const getContactById = jest.fn().mockResolvedValue({ id: {}, name: 'Ghost', number: '000' });
+    const { adapter } = readyAdapter({ getContactById });
+
+    await expect(adapter.getContactById('6281234567890@c.us')).resolves.toBeNull();
   });
 
   // joinGroupViaInviteCode answers 503 for a transport failure (a refused invite is no longer
   // conflated with a dead page at that call site). The dead page still has to reach the liveness
   // path rather than being reported purely as the caller's bad invite code.
   it('detects a transport error during joinGroupViaInviteCode (a 503 to the caller)', async () => {
-    const acceptInvite = jest.fn().mockRejectedValue(new Error('Protocol error: Target closed'));
-    const { adapter, onDisconnected } = readyAdapter({ acceptInvite });
+    const evaluate = jest.fn().mockRejectedValue(new Error('Protocol error: Target closed'));
+    const { adapter, onDisconnected } = readyAdapter({ pupPage: { evaluate } });
 
     await expect(adapter.joinGroupViaInviteCode('CODE123')).rejects.toBeInstanceOf(EngineTransportError);
 
@@ -5567,8 +9963,8 @@ describe('WhatsAppWebJsAdapter page transport error detection (wedged page fast-
   });
 
   it('does not report an ordinary refused invite as a disconnect', async () => {
-    const acceptInvite = jest.fn().mockRejectedValue(new Error('Evaluation failed: invite revoked'));
-    const { adapter, onDisconnected } = readyAdapter({ acceptInvite });
+    const evaluate = jest.fn().mockRejectedValue(new Error('Evaluation failed: invite revoked'));
+    const { adapter, onDisconnected } = readyAdapter({ pupPage: { evaluate } });
 
     await expect(adapter.joinGroupViaInviteCode('BAD')).rejects.toBeInstanceOf(InvalidInviteCodeError);
 
@@ -5597,42 +9993,51 @@ describe('WhatsAppWebJsAdapter group join + settings + own profile', () => {
   };
 
   describe('joinGroupViaInviteCode', () => {
-    it('returns the joined group id from acceptInvite', async () => {
-      const acceptInvite = jest.fn().mockResolvedValue('120363000@g.us');
-      await expect(readyAdapter({ acceptInvite }).joinGroupViaInviteCode('CODE123')).resolves.toBe('120363000@g.us');
-      expect(acceptInvite).toHaveBeenCalledWith('CODE123');
+    it('returns the joined group id the join job answers', async () => {
+      const evaluate = jest.fn().mockResolvedValue({ gid: '120363000@g.us' });
+      await expect(readyAdapter({ pupPage: { evaluate } }).joinGroupViaInviteCode('CODE123')).resolves.toBe(
+        '120363000@g.us',
+      );
+      expect(evaluate).toHaveBeenCalledWith(joinInviteInPage, 'CODE123');
     });
 
     it('maps a thrown page error to InvalidInviteCodeError (400)', async () => {
-      const acceptInvite = jest.fn().mockRejectedValue(new Error('Evaluation failed: invite revoked'));
-      await expect(readyAdapter({ acceptInvite }).joinGroupViaInviteCode('BAD')).rejects.toBeInstanceOf(
+      const evaluate = jest.fn().mockRejectedValue(new Error('Evaluation failed: invite revoked'));
+      await expect(readyAdapter({ pupPage: { evaluate } }).joinGroupViaInviteCode('BAD')).rejects.toBeInstanceOf(
         InvalidInviteCodeError,
       );
     });
 
     it('maps a gid-less result to InvalidInviteCodeError (400)', async () => {
-      const acceptInvite = jest.fn().mockResolvedValue(undefined);
-      await expect(readyAdapter({ acceptInvite }).joinGroupViaInviteCode('BAD')).rejects.toBeInstanceOf(
+      const evaluate = jest.fn().mockResolvedValue({});
+      await expect(readyAdapter({ pupPage: { evaluate } }).joinGroupViaInviteCode('BAD')).rejects.toBeInstanceOf(
         InvalidInviteCodeError,
       );
     });
   });
 
   describe('setGroupMessagesAdminsOnly / setGroupInfoAdminsOnly', () => {
-    const groupClient = (impl: Record<string, jest.Mock>) => ({
-      getChatById: jest.fn().mockResolvedValue({ isGroup: true, ...impl }),
+    // Both are sent in the page, as the property WhatsApp names them. What the page answers is covered in
+    // wwebjs-group-write-status.spec.ts.
+    const groupClient = (evaluate: jest.Mock) => ({
+      getChatById: jest.fn().mockResolvedValue({ isGroup: true }),
+      pupPage: { evaluate },
     });
 
-    it('resolves the group chat and calls setMessagesAdminsOnly', async () => {
-      const setMessagesAdminsOnly = jest.fn().mockResolvedValue(true);
-      await readyAdapter(groupClient({ setMessagesAdminsOnly })).setGroupMessagesAdminsOnly('g@g.us', true);
-      expect(setMessagesAdminsOnly).toHaveBeenCalledWith(true);
-    });
-
-    it('resolves the group chat and calls setInfoAdminsOnly', async () => {
-      const setInfoAdminsOnly = jest.fn().mockResolvedValue(true);
-      await readyAdapter(groupClient({ setInfoAdminsOnly })).setGroupInfoAdminsOnly('g@g.us', false);
-      expect(setInfoAdminsOnly).toHaveBeenCalledWith(false);
+    it.each([
+      ['setGroupMessagesAdminsOnly', true, 'announcement', 1],
+      ['setGroupMessagesAdminsOnly', false, 'announcement', 0],
+      ['setGroupInfoAdminsOnly', true, 'restrict', 1],
+      ['setGroupInfoAdminsOnly', false, 'restrict', 0],
+    ] as const)('%s(%s) is sent as the property %s with the value %i', async (method, adminsOnly, property, value) => {
+      const evaluate = jest.fn().mockResolvedValue({ status: 200 });
+      await readyAdapter(groupClient(evaluate))[method]('120363000000000077@g.us', adminsOnly);
+      expect(evaluate).toHaveBeenCalledWith(expect.any(Function), {
+        kind: 'property',
+        chatId: '120363000000000077@g.us',
+        property,
+        value,
+      });
     });
 
     it('throws GroupNotFoundError (404) when the chat is not a group', async () => {
@@ -5644,14 +10049,15 @@ describe('WhatsAppWebJsAdapter group join + settings + own profile', () => {
 
     it('throws GroupNotFoundError (404) when the chat id is unknown (getChatById resolves undefined)', async () => {
       const getChatById = jest.fn().mockResolvedValue(undefined);
-      await expect(readyAdapter({ getChatById }).setGroupMessagesAdminsOnly('gone@g.us', true)).rejects.toBeInstanceOf(
-        GroupNotFoundError,
-      );
+      await expect(
+        readyAdapter({ getChatById }).setGroupMessagesAdminsOnly('120363000000000078@g.us', true),
+      ).rejects.toBeInstanceOf(GroupNotFoundError);
     });
 
     // The nine write routes that previously threw a bare Error('Chat is not a group') for a
     // non-group id (surfacing as an opaque 500) now share this guard: unknown id, 1:1 id and
-    // status id are all GroupNotFoundError (404), like the guarded settings writes above.
+    // status id are all GroupNotFoundError (404), like the guarded settings writes above. The
+    // membership-request approve/reject writes went straight to the page and answered 500 the same way.
     it.each([
       ['addParticipants', (a: WhatsAppWebJsAdapter) => a.addParticipants('628111@c.us', ['628222@c.us'])],
       ['removeParticipants', (a: WhatsAppWebJsAdapter) => a.removeParticipants('628111@c.us', ['628222@c.us'])],
@@ -5662,31 +10068,62 @@ describe('WhatsAppWebJsAdapter group join + settings + own profile', () => {
       ['setGroupDescription', (a: WhatsAppWebJsAdapter) => a.setGroupDescription('628111@c.us', 'New description')],
       ['getGroupInviteCode', (a: WhatsAppWebJsAdapter) => a.getGroupInviteCode('628111@c.us')],
       ['revokeGroupInviteCode', (a: WhatsAppWebJsAdapter) => a.revokeGroupInviteCode('628111@c.us')],
+      ['approveGroupMembershipRequests', (a: WhatsAppWebJsAdapter) => a.approveGroupMembershipRequests('628111@c.us')],
+      ['rejectGroupMembershipRequests', (a: WhatsAppWebJsAdapter) => a.rejectGroupMembershipRequests('628111@c.us')],
+      [
+        'approveGroupMembershipRequests (named)',
+        (a: WhatsAppWebJsAdapter) => a.approveGroupMembershipRequests('628111@c.us', ['628222@c.us']),
+      ],
+      [
+        'rejectGroupMembershipRequests (named)',
+        (a: WhatsAppWebJsAdapter) => a.rejectGroupMembershipRequests('628111@c.us', ['628222@c.us']),
+      ],
     ])('%s answers 404 (GroupNotFoundError) when the id is not a group', async (_name, call) => {
       const getChatById = jest.fn().mockResolvedValue({ isGroup: false });
       await expect(call(readyAdapter({ getChatById }))).rejects.toBeInstanceOf(GroupNotFoundError);
     });
 
-    it.each([
-      ['setGroupMessagesAdminsOnly', 'setMessagesAdminsOnly'],
-      ['setGroupInfoAdminsOnly', 'setInfoAdminsOnly'],
-    ])('%s throws EngineRefusedError (403) when the engine reports false (no admin rights)', async (method, native) => {
-      // wwebjs RESOLVES false (instead of throwing) on a ServerStatusCodeError — a silent no-op
-      // would dress up a refused write as a success.
-      const client = groupClient({ [native]: jest.fn().mockResolvedValue(false) });
-      const call = (readyAdapter(client) as unknown as Record<string, (g: string, v: boolean) => Promise<void>>)[
-        method
-      ]('g@g.us', true);
-      const err = await call.catch((e: unknown) => e);
-      expect(err).toBeInstanceOf(EngineRefusedError);
-      expect((err as Error).message).toMatch(/admin rights required/);
+    it.each(['setGroupMessagesAdminsOnly', 'setGroupInfoAdminsOnly'] as const)(
+      '%s throws EngineRefusedError (403) when WhatsApp refuses it (no admin rights)',
+      async method => {
+        const evaluate = jest.fn().mockResolvedValue({ status: 403 });
+        const err = await readyAdapter(groupClient(evaluate))
+          [method]('120363000000000077@g.us', true)
+          .catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(EngineRefusedError);
+        expect((err as Error).message).toMatch(/WhatsApp refused it \(403\)/);
+      },
+    );
+  });
+
+  describe('sendAlbumMessage (no album send in wwjs 1.34.8 → honest 501)', () => {
+    it('rejects with EngineNotSupportedError (501) before reading any photo', async () => {
+      const engine: IWhatsAppEngine = readyAdapter({});
+      const err = await engine
+        .sendAlbumMessage('628111@c.us', [{ data: 'https://example.com/1.jpg', mimetype: 'image/jpeg' }], {
+          beforeTile: jest.fn(),
+          tileSent: jest.fn(),
+        })
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(EngineNotSupportedError);
+      expect((err as EngineNotSupportedError).getStatus()).toBe(501);
     });
   });
 
-  describe('setGroupEphemeral (no wwjs 1.34.7 API → honest 501)', () => {
+  describe('setGroupEphemeral (no wwjs 1.34.8 API → honest 501)', () => {
     it('rejects with EngineNotSupportedError (501)', async () => {
       const err = await readyAdapter({})
         .setGroupEphemeral('g@g.us', 86400)
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(EngineNotSupportedError);
+      expect((err as EngineNotSupportedError).getStatus()).toBe(501);
+    });
+  });
+
+  describe('setGroupMemberLabel (no wwjs 1.34.8 API → honest 501)', () => {
+    it('rejects with EngineNotSupportedError (501)', async () => {
+      const err = await readyAdapter({})
+        .setGroupMemberLabel('g@g.us', 'Site A')
         .catch((e: unknown) => e);
       expect(err).toBeInstanceOf(EngineNotSupportedError);
       expect((err as EngineNotSupportedError).getStatus()).toBe(501);
@@ -5711,39 +10148,59 @@ describe('WhatsAppWebJsAdapter group join + settings + own profile', () => {
 
     it('setProfileStatus delegates to client.setStatus', async () => {
       const setStatus = jest.fn().mockResolvedValue(undefined);
-      await readyAdapter({ setStatus }).setProfileStatus('busy');
+      // The page says the build still has the setter the library calls.
+      const pupPage = { evaluate: jest.fn().mockResolvedValue(true) };
+      await readyAdapter({ setStatus, pupPage }).setProfileStatus('busy');
       expect(setStatus).toHaveBeenCalledWith('busy');
     });
   });
 
   describe('setProfilePicture', () => {
+    const OWN = '628000000001@c.us';
+    // The picture is sent in the page under the id of the account itself. What the page answers is covered in
+    // wwebjs-group-write-status.spec.ts.
+    const accountOn = (answer: unknown) => {
+      const evaluate = jest.fn().mockResolvedValue(answer);
+      return { evaluate, adapter: readyAdapter({ info: { wid: { _serialized: OWN } }, pupPage: { evaluate } }) };
+    };
+    const sentPicture = (evaluate: jest.Mock): MessageMedia =>
+      (evaluate.mock.calls as Array<[unknown, { kind: string; chatId: string; picture: MessageMedia }]>)[0][1].picture;
+
     it('converts base64 MediaInput to a MessageMedia (same helper as media sends)', async () => {
-      const setProfilePicture = jest.fn().mockResolvedValue(true);
-      await readyAdapter({ setProfilePicture }).setProfilePicture({
-        mimetype: 'image/png',
-        data: Buffer.from([1, 2, 3]).toString('base64'),
-      });
-      const calls = setProfilePicture.mock.calls as Array<[MessageMedia]>;
-      const media = calls[0][0];
+      const { adapter, evaluate } = accountOn({ status: 200 });
+      await adapter.setProfilePicture({ mimetype: 'image/png', data: Buffer.from([1, 2, 3]).toString('base64') });
+      expect(evaluate).toHaveBeenCalledWith(
+        expect.any(Function),
+        expect.objectContaining({ kind: 'picture', chatId: OWN }),
+      );
+      const media = sentPicture(evaluate);
       expect(media).toBeInstanceOf(MessageMedia);
       expect(media.mimetype).toBe('image/png');
       expect(media.data).toBe(Buffer.from([1, 2, 3]).toString('base64'));
     });
 
     it('converts a Buffer payload to base64 MessageMedia', async () => {
-      const setProfilePicture = jest.fn().mockResolvedValue(true);
-      await readyAdapter({ setProfilePicture }).setProfilePicture({ mimetype: 'image/jpeg', data: Buffer.from('IMG') });
-      const calls = setProfilePicture.mock.calls as Array<[MessageMedia]>;
-      expect(calls[0][0].data).toBe(Buffer.from('IMG').toString('base64'));
+      const { adapter, evaluate } = accountOn({ status: 200 });
+      await adapter.setProfilePicture({ mimetype: 'image/jpeg', data: Buffer.from('IMG') });
+      expect(sentPicture(evaluate).data).toBe(Buffer.from('IMG').toString('base64'));
     });
 
-    it('throws EngineRefusedError (403) when the engine resolves false', async () => {
-      const setProfilePicture = jest.fn().mockResolvedValue(false);
-      const err = await readyAdapter({ setProfilePicture })
-        .setProfilePicture({ mimetype: 'image/jpeg', data: 'AAAA' })
+    it('throws EngineRefusedError (403) when WhatsApp refuses it', async () => {
+      const err = await accountOn({ status: 403 })
+        .adapter.setProfilePicture({ mimetype: 'image/jpeg', data: 'AAAA' })
         .catch((e: unknown) => e);
       expect(err).toBeInstanceOf(EngineRefusedError);
       expect((err as Error).message).toMatch(/rejected the profile picture change/);
+    });
+
+    // The write is addressed by the account's own id, so a client that has not reported it asks nothing of the page.
+    it('answers the retryable 409 when the client has not reported its own account id', async () => {
+      const evaluate = jest.fn();
+      const err = await readyAdapter({ info: {}, pupPage: { evaluate } })
+        .setProfilePicture({ mimetype: 'image/jpeg', data: 'AAAA' })
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(EngineNotReadyError);
+      expect(evaluate).not.toHaveBeenCalled();
     });
   });
 
@@ -5827,7 +10284,11 @@ describe('WhatsAppWebJsAdapter honest outcomes (no phantom success)', () => {
         },
         '628333@c.us': { code: 409, message: 'The participant is already a group member', isInviteV4Sent: false },
       });
-      const adapter = readyAdapter({ getChatById: jest.fn().mockResolvedValue(groupChat({ addParticipants })) });
+      const adapter = readyAdapter({
+        getChatById: jest.fn().mockResolvedValue(groupChat({ addParticipants })),
+        // The page still has the library's invitation sender, so the add is the library's own.
+        pupPage: { evaluate: jest.fn().mockResolvedValue(true) },
+      });
 
       const results = await adapter.addParticipants(GROUP, ['628111', '628222@c.us', '628333']);
 
@@ -5859,7 +10320,11 @@ describe('WhatsAppWebJsAdapter honest outcomes (no phantom success)', () => {
           isInviteV4Sent: true,
         },
       });
-      const adapter = readyAdapter({ getChatById: jest.fn().mockResolvedValue(groupChat({ addParticipants })) });
+      const adapter = readyAdapter({
+        getChatById: jest.fn().mockResolvedValue(groupChat({ addParticipants })),
+        // The page still has the library's invitation sender, so the add is the library's own.
+        pupPage: { evaluate: jest.fn().mockResolvedValue(true) },
+      });
 
       const results = await adapter.addParticipants(GROUP, ['628111', '628222']);
 
@@ -5887,7 +10352,11 @@ describe('WhatsAppWebJsAdapter honest outcomes (no phantom success)', () => {
           isInviteV4Sent: false,
         },
       });
-      const adapter = readyAdapter({ getChatById: jest.fn().mockResolvedValue(groupChat({ addParticipants })) });
+      const adapter = readyAdapter({
+        getChatById: jest.fn().mockResolvedValue(groupChat({ addParticipants })),
+        // The page still has the library's invitation sender, so the add is the library's own.
+        pupPage: { evaluate: jest.fn().mockResolvedValue(true) },
+      });
       const err = await adapter.addParticipants(GROUP, ['628111']).catch((e: unknown) => e);
       expect(err).toBeInstanceOf(EngineRefusedError);
       expect((err as Error).message).toMatch(/failed for all 1 participant/);
@@ -5897,7 +10366,11 @@ describe('WhatsAppWebJsAdapter honest outcomes (no phantom success)', () => {
       const addParticipants = jest
         .fn()
         .mockResolvedValue('AddParticipantsError: You have no admin rights to add a participant to a group');
-      const adapter = readyAdapter({ getChatById: jest.fn().mockResolvedValue(groupChat({ addParticipants })) });
+      const adapter = readyAdapter({
+        getChatById: jest.fn().mockResolvedValue(groupChat({ addParticipants })),
+        // The page still has the library's invitation sender, so the add is the library's own.
+        pupPage: { evaluate: jest.fn().mockResolvedValue(true) },
+      });
       const err = await adapter.addParticipants(GROUP, ['628111']).catch((e: unknown) => e);
       expect(err).toBeInstanceOf(EngineRefusedError);
       expect((err as Error).message).toMatch(/no admin rights/);
@@ -5908,7 +10381,11 @@ describe('WhatsAppWebJsAdapter honest outcomes (no phantom success)', () => {
         '628111@c.us': { code: 404, message: 'The phone number is not registered on WhatsApp', isInviteV4Sent: false },
         '628222@c.us': { code: 404, message: 'The phone number is not registered on WhatsApp', isInviteV4Sent: false },
       });
-      const adapter = readyAdapter({ getChatById: jest.fn().mockResolvedValue(groupChat({ addParticipants })) });
+      const adapter = readyAdapter({
+        getChatById: jest.fn().mockResolvedValue(groupChat({ addParticipants })),
+        // The page still has the library's invitation sender, so the add is the library's own.
+        pupPage: { evaluate: jest.fn().mockResolvedValue(true) },
+      });
       const err = await adapter.addParticipants(GROUP, ['628111', '628222']).catch((e: unknown) => e);
       expect(err).toBeInstanceOf(EngineRefusedError);
       expect((err as Error).message).toMatch(/failed for all 2 participant/);
@@ -6027,34 +10504,32 @@ describe('WhatsAppWebJsAdapter honest outcomes (no phantom success)', () => {
         await (adapter as unknown as Record<string, (g: string, p: string[]) => Promise<unknown>>)[op](GROUP, [
           '628111',
           '628222@c.us',
-          '12345678901234567890@lid',
+          '123456789012345@lid',
         ]);
-        expect(libOp).toHaveBeenCalledWith(['628111@c.us', '628222@c.us', '12345678901234567890@lid']);
+        expect(libOp).toHaveBeenCalledWith(['628111@c.us', '628222@c.us', '123456789012345@lid']);
       });
     },
   );
 
-  describe('setGroupSubject / setGroupDescription (library boolean is honored)', () => {
-    it.each([
-      ['setGroupSubject', 'setSubject'],
-      ['setGroupDescription', 'setDescription'],
-    ] as const)('%s throws EngineRefusedError when wwebjs resolves false', async (method, libMethod) => {
-      const chat = groupChat({ [libMethod]: jest.fn().mockResolvedValue(false) });
-      const adapter = readyAdapter({ getChatById: jest.fn().mockResolvedValue(chat) });
-      await expect(
-        (adapter as unknown as Record<string, (g: string, v: string) => Promise<void>>)[method](GROUP, 'New'),
-      ).rejects.toBeInstanceOf(EngineRefusedError);
+  describe('setGroupSubject / setGroupDescription (the status of WhatsApp is honored)', () => {
+    // Both are sent in the page. What the page answers beyond a refusal or a success is covered in
+    // wwebjs-group-write-status.spec.ts.
+    const onPage = (evaluate: jest.Mock) => ({
+      getChatById: jest.fn().mockResolvedValue(groupChat({})),
+      pupPage: { evaluate },
     });
 
-    it.each([
-      ['setGroupSubject', 'setSubject'],
-      ['setGroupDescription', 'setDescription'],
-    ] as const)('%s resolves on true', async (method, libMethod) => {
-      const chat = groupChat({ [libMethod]: jest.fn().mockResolvedValue(true) });
-      const adapter = readyAdapter({ getChatById: jest.fn().mockResolvedValue(chat) });
-      await expect(
-        (adapter as unknown as Record<string, (g: string, v: string) => Promise<void>>)[method](GROUP, 'New'),
-      ).resolves.toBeUndefined();
+    it.each(['setGroupSubject', 'setGroupDescription'] as const)(
+      '%s throws EngineRefusedError when WhatsApp refuses it',
+      async method => {
+        const adapter = readyAdapter(onPage(jest.fn().mockResolvedValue({ status: 403 })));
+        await expect(adapter[method](GROUP, 'New')).rejects.toBeInstanceOf(EngineRefusedError);
+      },
+    );
+
+    it.each(['setGroupSubject', 'setGroupDescription'] as const)('%s resolves on a success', async method => {
+      const adapter = readyAdapter(onPage(jest.fn().mockResolvedValue({ status: 200 })));
+      await expect(adapter[method](GROUP, 'New')).resolves.toBeUndefined();
     });
   });
 
@@ -6077,16 +10552,20 @@ describe('WhatsAppWebJsAdapter honest outcomes (no phantom success)', () => {
     });
   });
 
-  describe('unsubscribeFromChannel (library boolean is honored)', () => {
-    it('throws EngineRefusedError when wwebjs resolves false', async () => {
-      const adapter = readyAdapter({ unsubscribeFromChannel: jest.fn().mockResolvedValue(false) });
+  describe('unsubscribeFromChannel (the status of the page is honored)', () => {
+    // The unsubscription is sent in the page, which answers the status WhatsApp gave. What the page answers for each
+    // status is covered in wwebjs-channel-write-status.spec.ts.
+    const pageAnswering = (answer: unknown) => ({ pupPage: { evaluate: jest.fn().mockResolvedValue(answer) } });
+
+    it('throws EngineRefusedError when the page answers a refusal', async () => {
+      const adapter = readyAdapter(pageAnswering({ status: 403, local: true }));
       await expect(adapter.unsubscribeFromChannel('120363401234567890@newsletter')).rejects.toBeInstanceOf(
         EngineRefusedError,
       );
     });
 
-    it('resolves on true', async () => {
-      const adapter = readyAdapter({ unsubscribeFromChannel: jest.fn().mockResolvedValue(true) });
+    it('resolves on 200', async () => {
+      const adapter = readyAdapter(pageAnswering({ status: 200 }));
       await expect(adapter.unsubscribeFromChannel('120363401234567890@newsletter')).resolves.toBeUndefined();
     });
   });
@@ -6107,7 +10586,7 @@ describe('WhatsAppWebJsAdapter honest outcomes (no phantom success)', () => {
     });
 
     it('joinGroupViaInviteCode answers EngineTransportError (503) on a dead page — not 400', async () => {
-      const adapter = readyAdapter({ acceptInvite: jest.fn().mockRejectedValue(transportError()) });
+      const adapter = readyAdapter({ pupPage: { evaluate: jest.fn().mockRejectedValue(transportError()) } });
       await expect(adapter.joinGroupViaInviteCode('CODE123')).rejects.toBeInstanceOf(EngineTransportError);
     });
 
@@ -6117,31 +10596,67 @@ describe('WhatsAppWebJsAdapter honest outcomes (no phantom success)', () => {
     it.each([
       ['setProfileName', (a: WhatsAppWebJsAdapter) => a.setProfileName('New Name')],
       ['setProfileStatus', (a: WhatsAppWebJsAdapter) => a.setProfileStatus('Busy')],
-      ['setProfilePicture', (a: WhatsAppWebJsAdapter) => a.setProfilePicture({ mimetype: 'image/png', data: 'aGk=' })],
-      ['deleteProfilePicture', (a: WhatsAppWebJsAdapter) => a.deleteProfilePicture()],
       ['getContactStatuses', (a: WhatsAppWebJsAdapter) => a.getContactStatuses()],
-      ['postTextStatus', (a: WhatsAppWebJsAdapter) => a.postTextStatus('hello', {})],
       ['deleteStatus', (a: WhatsAppWebJsAdapter) => a.deleteStatus('status@broadcast')],
       ['getSubscribedChannels', (a: WhatsAppWebJsAdapter) => a.getSubscribedChannels()],
-      // The channel WRITES take the same path: deleteChannel reached the client directly, so a dead
-      // page there surfaced as an opaque 500 under a session still reporting READY, while the route
-      // documents 503. unsubscribeFromChannel is its structural twin and was already wrapped.
-      ['deleteChannel', (a: WhatsAppWebJsAdapter) => a.deleteChannel('1200@newsletter')],
-      ['unsubscribeFromChannel', (a: WhatsAppWebJsAdapter) => a.unsubscribeFromChannel('1200@newsletter')],
     ])('%s answers EngineTransportError (503) on a dead page', async (_name, call) => {
       const adapter = readyAdapter({
         setDisplayName: jest.fn().mockRejectedValue(transportError()),
         setStatus: jest.fn().mockRejectedValue(transportError()),
-        setProfilePicture: jest.fn().mockRejectedValue(transportError()),
-        deleteProfilePicture: jest.fn().mockRejectedValue(transportError()),
+        pupPage: { evaluate: jest.fn().mockResolvedValue(true) },
         getBroadcasts: jest.fn().mockRejectedValue(transportError()),
         sendMessage: jest.fn().mockRejectedValue(transportError()),
         revokeStatusMessage: jest.fn().mockRejectedValue(transportError()),
         getChannels: jest.fn().mockRejectedValue(transportError()),
-        deleteChannel: jest.fn().mockRejectedValue(transportError()),
-        unsubscribeFromChannel: jest.fn().mockRejectedValue(transportError()),
       });
       await expect(call(adapter)).rejects.toBeInstanceOf(EngineTransportError);
+    });
+
+    // The pictures and the channel writes are sent in the page, so the death is the page call's.
+    it.each([
+      ['setProfilePicture', (a: WhatsAppWebJsAdapter) => a.setProfilePicture({ mimetype: 'image/png', data: 'aGk=' })],
+      ['deleteProfilePicture', (a: WhatsAppWebJsAdapter) => a.deleteProfilePicture()],
+      ['deleteChannel', (a: WhatsAppWebJsAdapter) => a.deleteChannel('1200@newsletter')],
+      ['unsubscribeFromChannel', (a: WhatsAppWebJsAdapter) => a.unsubscribeFromChannel('1200@newsletter')],
+    ])('%s answers EngineTransportError (503) on a dead page', async (_name, call) => {
+      const adapter = readyAdapter({
+        info: { wid: { _serialized: '628000000001@c.us' } },
+        pupPage: { evaluate: jest.fn().mockRejectedValue(transportError()) },
+      });
+      await expect(call(adapter)).rejects.toBeInstanceOf(EngineTransportError);
+    });
+
+    /**
+     * The non-idempotent writes are the exception, and deliberately so.
+     *
+     * whatsapp-web.js can throw AFTER the request is on the wire, so a transport failure here does
+     * not prove the status was not posted or the channel not created. `503` is the one status the
+     * clients read as "the gateway declined before acting", and the Go client replays a POST on it,
+     * so answering it would have a retrying caller publish the status twice. These report the death
+     * like everything else, then rethrow untouched, which is what the message sends already do.
+     */
+    it.each([
+      ['postTextStatus', (a: WhatsAppWebJsAdapter) => a.postTextStatus('hello', {})],
+      // The three media variants all land on the same postMediaStatus delegate.
+      ['postImageStatus', (a: WhatsAppWebJsAdapter) => a.postImageStatus({ mimetype: 'image/png', data: 'aGk=' }, {})],
+      ['postVideoStatus', (a: WhatsAppWebJsAdapter) => a.postVideoStatus({ mimetype: 'video/mp4', data: 'aGk=' }, {})],
+      ['postVoiceStatus', (a: WhatsAppWebJsAdapter) => a.postVoiceStatus({ mimetype: 'audio/ogg', data: 'aGk=' }, {})],
+      ['createChannel', (a: WhatsAppWebJsAdapter) => a.createChannel('name')],
+    ])('%s reports the death but keeps its own error, so a replay cannot duplicate', async (_name, call) => {
+      const adapter = readyAdapter({
+        sendMessage: jest.fn().mockRejectedValue(transportError()),
+        createChannel: jest.fn().mockRejectedValue(transportError()),
+      });
+      const thrown = await call(adapter).catch((error: unknown) => error);
+
+      expect(thrown).toBeInstanceOf(Error);
+      expect(thrown).not.toBeInstanceOf(EngineTransportError);
+      expect((thrown as Error).message).toContain('Target closed');
+    });
+
+    it('deleteStatus keeps the 503: revoking an already-revoked status converges, so a replay is safe', async () => {
+      const adapter = readyAdapter({ revokeStatusMessage: jest.fn().mockRejectedValue(transportError()) });
+      await expect(adapter.deleteStatus('status@broadcast')).rejects.toBeInstanceOf(EngineTransportError);
     });
 
     it('setProfilePicture classifies a dead page even when the media conversion itself fails on the dying transport', async () => {
@@ -6149,7 +10664,7 @@ describe('WhatsAppWebJsAdapter honest outcomes (no phantom success)', () => {
       // dies first. The conversion stays OUTSIDE withPage by design (a bad URL is a 400-class
       // failure, not a transport death), so this case asserts the rejection is the raw TypeError
       // from the mock - documenting the boundary rather than forcing it into the 503 class.
-      const adapter = readyAdapter({ setProfilePicture: jest.fn() });
+      const adapter = readyAdapter({});
       await expect(
         adapter.setProfilePicture({ mimetype: 'image/png', data: 'http://dead.lan/x.png' }),
       ).rejects.toBeInstanceOf(Error);
@@ -6157,7 +10672,7 @@ describe('WhatsAppWebJsAdapter honest outcomes (no phantom success)', () => {
 
     it('joinGroupViaInviteCode still maps a refused invite to InvalidInviteCodeError (400)', async () => {
       const adapter = readyAdapter({
-        acceptInvite: jest.fn().mockRejectedValue(new Error('Evaluation failed: Error: 404')),
+        pupPage: { evaluate: jest.fn().mockRejectedValue(new Error('Evaluation failed: Error: 404')) },
       });
       await expect(adapter.joinGroupViaInviteCode('BAD')).rejects.toBeInstanceOf(InvalidInviteCodeError);
     });
@@ -6169,7 +10684,7 @@ describe('WhatsAppWebJsAdapter honest outcomes (no phantom success)', () => {
 
     it('getProfilePicture maps undefined — the library\'s only "no picture" channel — to null', async () => {
       // `Client.getProfilePicUrl` catches ServerStatusCodeError INSIDE the page and resolves
-      // `undefined` (Client.js:2163-2164), then ends `return profilePic ? profilePic.eurl :
+      // `undefined` (in Client.getProfilePicUrl), then ends `return profilePic ? profilePic.eurl :
       // undefined`. So the no-picture verdict reaches us as a VALUE and never as a rejection.
       const adapter = readyAdapter({ getProfilePicUrl: jest.fn().mockResolvedValue(undefined) });
       await expect(adapter.getProfilePicture('12345@c.us')).resolves.toBeNull();
@@ -6220,7 +10735,7 @@ describe('WhatsAppWebJsAdapter honest outcomes (no phantom success)', () => {
       const onStateChanged = jest.fn();
       (adapter as unknown as { client: unknown }).client = client;
       (adapter as unknown as { callbacks: unknown }).callbacks = { onActionRequired, onStateChanged };
-      (adapter as unknown as { setupEventHandlers: () => void }).setupEventHandlers();
+      (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.setupEventHandlers();
       // Default: window.WWebJS present (reconcile probe) AND no modal (watcher ticks that aren't
       // overridden). mockResolvedValueOnce in a test takes precedence for exactly the next call.
       evaluate.mockResolvedValue(true);
@@ -6280,13 +10795,55 @@ describe('WhatsAppWebJsAdapter honest outcomes (no phantom success)', () => {
         expect(adapter.getStatus()).toBe(EngineStatus.READY);
         expect(onActionRequired).not.toHaveBeenCalled();
 
-        // Fifth click on a modal that is still there — the click is not landing, a human must act.
+        // The fifth click may be the one that dismisses the last screen of a flow, which is only known when the
+        // next probe finds the modal gone, so it does not trip yet.
+        evaluate.mockResolvedValueOnce({ modalPresent: true, dismissed: true } satisfies ModalProbe);
+        await jest.advanceTimersByTimeAsync(5100);
+        expect(adapter.getStatus()).toBe(EngineStatus.READY);
+        expect(onActionRequired).not.toHaveBeenCalled();
+
+        // A sixth click on a modal that survived five: the click is not landing, a human must act.
         evaluate.mockResolvedValueOnce({ modalPresent: true, dismissed: true } satisfies ModalProbe);
         await jest.advanceTimersByTimeAsync(5100);
 
         expect(adapter.getStatus()).toBe(EngineStatus.ACTION_REQUIRED);
         expect(onActionRequired).toHaveBeenCalledTimes(1);
-        expect(onActionRequired).toHaveBeenCalledWith(expect.stringMatching(/onboarding modal/i));
+        expect(onActionRequired).toHaveBeenCalledWith(expect.stringMatching(/onboarding modal after 5 attempts/i));
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    // A flow of five screens is five clicks that each land. The probe after the last one finds the modal gone, and
+    // what was clicked before is not held against a modal that shows up again later.
+    it('does not fall back for clicks that landed: the count restarts once the modal is gone', async () => {
+      jest.useFakeTimers();
+      try {
+        const { adapter, evaluate, onActionRequired } = promoteToReady();
+        (adapter as unknown as { client: EventEmitter }).client.emit('authenticated');
+        await jest.advanceTimersByTimeAsync(2100);
+        expect(adapter.getStatus()).toBe(EngineStatus.READY);
+
+        const tick = async (probe: ModalProbe): Promise<void> => {
+          evaluate.mockResolvedValueOnce(probe);
+          await jest.advanceTimersByTimeAsync(5100);
+        };
+        const click: ModalProbe = { modalPresent: true, dismissed: true };
+        const gone: ModalProbe = { modalPresent: false, dismissed: false };
+
+        for (let i = 0; i < 5; i++) await tick(click);
+        await tick(gone);
+        expect(adapter.getStatus()).toBe(EngineStatus.READY);
+        expect(onActionRequired).not.toHaveBeenCalled();
+
+        // Five more clicks after it was gone are a new run, not the sixth to ninth of one.
+        for (let i = 0; i < 5; i++) await tick(click);
+        expect(adapter.getStatus()).toBe(EngineStatus.READY);
+        expect(onActionRequired).not.toHaveBeenCalled();
+
+        await tick(click);
+        expect(adapter.getStatus()).toBe(EngineStatus.ACTION_REQUIRED);
+        expect(onActionRequired).toHaveBeenCalledTimes(1);
       } finally {
         jest.useRealTimers();
       }
@@ -6403,8 +10960,8 @@ describe('WhatsAppWebJsAdapter honest outcomes (no phantom success)', () => {
         (client as EventEmitter).emit('authenticated');
         await jest.advanceTimersByTimeAsync(2100);
 
-        // Drive it to the fallback the only way that reaches it: clicks that keep failing to land.
-        for (let i = 0; i < 5; i++) {
+        // Drive it to the fallback the only way that reaches it: a modal that survives five clicks and is clicked again.
+        for (let i = 0; i < 6; i++) {
           evaluate.mockResolvedValueOnce({ modalPresent: true, dismissed: true } satisfies ModalProbe);
           await jest.advanceTimersByTimeAsync(5100);
         }
@@ -6414,6 +10971,34 @@ describe('WhatsAppWebJsAdapter honest outcomes (no phantom success)', () => {
         (client as EventEmitter).emit('ready');
         expect(adapter.getStatus()).toBe(EngineStatus.ACTION_REQUIRED);
         expect(onActionRequired).toHaveBeenCalledTimes(1);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    // A page navigation re-runs the inject, which fires 'authenticated' and then 'ready' again.
+    it('stays ACTION_REQUIRED through a re-inject and arms no readiness deadline', async () => {
+      jest.useFakeTimers();
+      try {
+        const { adapter, evaluate, client } = promoteToReady();
+
+        (client as EventEmitter).emit('authenticated');
+        await jest.advanceTimersByTimeAsync(2100);
+        for (let i = 0; i < 6; i++) {
+          evaluate.mockResolvedValueOnce({ modalPresent: true, dismissed: true } satisfies ModalProbe);
+          await jest.advanceTimersByTimeAsync(5100);
+        }
+        expect(adapter.getStatus()).toBe(EngineStatus.ACTION_REQUIRED);
+        const { reconcile: deadline } = adapter as unknown as { reconcile: { scheduleReadyReconcile: () => void } };
+        const reconcile = jest.spyOn(deadline, 'scheduleReadyReconcile');
+
+        (client as EventEmitter).emit('authenticated');
+        expect(adapter.getStatus()).toBe(EngineStatus.ACTION_REQUIRED);
+        (client as EventEmitter).emit('ready');
+        await jest.advanceTimersByTimeAsync(0);
+
+        expect(adapter.getStatus()).toBe(EngineStatus.ACTION_REQUIRED);
+        expect(reconcile).not.toHaveBeenCalled();
       } finally {
         jest.useRealTimers();
       }
@@ -6547,7 +11132,7 @@ describe('WhatsAppWebJsAdapter honest outcomes (no phantom success)', () => {
       const logger = (adapter as unknown as { logger: { debug: (m: string, meta?: unknown) => void } }).logger;
       const debugSpy = jest.spyOn(logger, 'debug').mockImplementation(() => undefined);
 
-      (adapter as unknown as { reportActionRequired: (reason: string) => void }).reportActionRequired(
+      (adapter as unknown as { onboardingWatcher: WwebjsOnboardingWatcher }).onboardingWatcher.reportActionRequired(
         'modal stuck after five clicks',
       );
 
@@ -6575,21 +11160,35 @@ describe('probeOnboardingModal (in-page onboarding modal detection)', () => {
     parentElement: FakeEl | null;
     offsetParent: unknown;
     getBoundingClientRect: () => { width: number; height: number };
+    getAttribute: (name: string) => string | null;
     click: jest.Mock;
   };
 
   const el = (
     textContent: string,
-    opts: { button?: boolean; roleButton?: boolean; hidden?: boolean } = {},
-  ): FakeEl => ({
-    tagName: opts.button ? 'BUTTON' : 'DIV',
-    role: opts.roleButton ? 'button' : null,
-    textContent,
-    parentElement: null,
-    offsetParent: opts.hidden ? null : {},
-    getBoundingClientRect: () => (opts.hidden ? { width: 0, height: 0 } : { width: 200, height: 40 }),
-    click: jest.fn(),
-  });
+    opts: {
+      button?: boolean;
+      roleButton?: boolean;
+      hidden?: boolean;
+      fixed?: boolean;
+      dialog?: boolean;
+      ariaModal?: boolean;
+    } = {},
+  ): FakeEl => {
+    const role = opts.roleButton ? 'button' : opts.dialog ? 'dialog' : null;
+    return {
+      tagName: opts.button ? 'BUTTON' : 'DIV',
+      role,
+      textContent,
+      parentElement: null,
+      // Chromium answers a null offsetParent for a position: fixed element, which is still on screen.
+      offsetParent: opts.hidden || opts.fixed ? null : {},
+      getBoundingClientRect: () => (opts.hidden ? { width: 0, height: 0 } : { width: 200, height: 40 }),
+      getAttribute: (name: string) =>
+        name === 'role' ? role : name === 'aria-modal' && opts.ariaModal ? 'true' : null,
+      click: jest.fn(),
+    };
+  };
 
   /** Wire children to a parent and return the parent, so ancestor walks have something to walk. */
   const nest = (parent: FakeEl, ...children: FakeEl[]): FakeEl => {
@@ -6618,6 +11217,15 @@ describe('probeOnboardingModal (in-page onboarding modal detection)', () => {
 
   it('clicks Continue when it sits inside the onboarding modal', () => {
     const button = el('Continue', { button: true });
+    nest(el("What's new on WhatsApp Web"), button);
+    install([button]);
+
+    expect(probeOnboardingModal()).toEqual({ modalPresent: true, dismissed: true });
+    expect(button.click).toHaveBeenCalledTimes(1);
+  });
+
+  it('clicks a Continue rendered with position: fixed', () => {
+    const button = el('Continue', { button: true, fixed: true });
     nest(el("What's new on WhatsApp Web"), button);
     install([button]);
 
@@ -6715,7 +11323,7 @@ describe('probeOnboardingModal (in-page onboarding modal detection)', () => {
 
   it('clicks a localised confirm button when the operator supplied its label', () => {
     const button = el('Continuar', { button: true });
-    nest(el('Novedades de WhatsApp Web'), button);
+    nest(el('Novedades de WhatsApp Web', { dialog: true }), button);
     install([button]);
 
     const result = probeOnboardingModal({
@@ -6725,6 +11333,33 @@ describe('probeOnboardingModal (in-page onboarding modal detection)', () => {
 
     expect(result).toEqual({ modalPresent: true, dismissed: true });
     expect(button.click).toHaveBeenCalledTimes(1);
+  });
+
+  it('accepts an aria-modal container as the dialog around an operator label', () => {
+    const button = el('Continuar', { button: true });
+    nest(el('Novidades do WhatsApp Web', { ariaModal: true }), nest(el('footer'), button));
+    install([button]);
+
+    expect(probeOnboardingModal({ labels: ['Continue', 'Continuar'], headingOptionalFor: ['Continuar'] })).toEqual({
+      modalPresent: true,
+      dismissed: true,
+    });
+    expect(button.click).toHaveBeenCalledTimes(1);
+  });
+
+  // The operator label skips the heading check, so the dialog is its only anchor: the same word on a
+  // button anywhere else on the page must not be clicked, since every click counts toward the limit
+  // that moves a ready session to action_required.
+  it('does not click an operator label that sits outside any dialog', () => {
+    const button = el('Continuar', { button: true });
+    nest(el('Novedades de WhatsApp Web'), button);
+    install([button]);
+
+    expect(probeOnboardingModal({ labels: ['Continue', 'Continuar'], headingOptionalFor: ['Continuar'] })).toEqual({
+      modalPresent: false,
+      dismissed: false,
+    });
+    expect(button.click).not.toHaveBeenCalled();
   });
 
   // The loosening is scoped to the operator's own labels: the default label keeps its heading guard, so
@@ -6754,6 +11389,23 @@ describe('probeOnboardingModal (in-page onboarding modal detection)', () => {
     expect(button.click).not.toHaveBeenCalled();
   });
 
+  // The unrecognised-dialog warning prints a label with whitespace runs collapsed, and operators are
+  // told to copy it into WWEBJS_ONBOARDING_CONTINUE_LABELS: a multi-word label must match as printed.
+  it.each([
+    ['split over elements and lines', 'Tudo\n  certo'],
+    ['joined by a non-breaking space', 'Tudo\u00a0certo'],
+  ])('dismisses a confirm button whose text is %s, with the label as the warning prints it', (_how, text) => {
+    const button = el(text, { button: true });
+    nest(el('Novidades', { dialog: true }), button);
+    install([button]);
+
+    expect(probeOnboardingModal({ labels: ['Continue', 'Tudo certo'], headingOptionalFor: ['Tudo certo'] })).toEqual({
+      modalPresent: true,
+      dismissed: true,
+    });
+    expect(button.click).toHaveBeenCalledTimes(1);
+  });
+
   it('matches the label exactly, so a longer string containing it is not a confirm button', () => {
     const button = el('Continuar con la copia de seguridad', { button: true });
     install([button]);
@@ -6771,6 +11423,21 @@ describe('probeOnboardingModal (in-page onboarding modal detection)', () => {
 // another language — shows up in the logs instead of failing silently. `collectDialogDiagnostics` is
 // a self-contained function for the same reason as the probe: it is stringified into the page, and
 // being plain means the DOM work is unit-testable here directly.
+describe('resolveOnboardingContinueLabels', () => {
+  const original = process.env.WWEBJS_ONBOARDING_CONTINUE_LABELS;
+
+  afterEach(() => {
+    if (original === undefined) delete process.env.WWEBJS_ONBOARDING_CONTINUE_LABELS;
+    else process.env.WWEBJS_ONBOARDING_CONTINUE_LABELS = original;
+  });
+
+  it('collapses whitespace runs in a configured label, as the probe compares it', () => {
+    process.env.WWEBJS_ONBOARDING_CONTINUE_LABELS = ' Tudo   certo ,Weiter,Tudo\u00a0certo, ';
+
+    expect(resolveOnboardingContinueLabels()).toEqual(['Continue', 'Tudo certo', 'Weiter', 'Tudo certo']);
+  });
+});
+
 describe('collectDialogDiagnostics (in-page dialog diagnostics)', () => {
   type FakeEl = {
     tagName: string;
@@ -6786,7 +11453,14 @@ describe('collectDialogDiagnostics (in-page dialog diagnostics)', () => {
 
   const el = (
     textContent: string,
-    opts: { tag?: string; role?: string; ariaModal?: boolean; ariaLabel?: string; hidden?: boolean } = {},
+    opts: {
+      tag?: string;
+      role?: string;
+      ariaModal?: boolean;
+      ariaLabel?: string;
+      hidden?: boolean;
+      fixed?: boolean;
+    } = {},
   ): FakeEl => {
     const ariaLabel = opts.ariaLabel ?? null;
     return {
@@ -6796,7 +11470,8 @@ describe('collectDialogDiagnostics (in-page dialog diagnostics)', () => {
       ariaLabel,
       textContent,
       parentElement: null,
-      offsetParent: opts.hidden ? null : {},
+      // Chromium answers a null offsetParent for a position: fixed element, which is still on screen.
+      offsetParent: opts.hidden || opts.fixed ? null : {},
       getBoundingClientRect: () => (opts.hidden ? { width: 0, height: 0 } : { width: 200, height: 40 }),
       getAttribute: (name: string) => (name === 'aria-label' ? ariaLabel : null),
     };
@@ -6858,6 +11533,18 @@ describe('collectDialogDiagnostics (in-page dialog diagnostics)', () => {
     expect(collectDialogDiagnostics()).toEqual([]);
   });
 
+  // Modal layers are commonly rendered with position: fixed.
+  it('reports a dialog rendered with position: fixed', () => {
+    const heading = el('A fresh look for WhatsApp Web', { role: 'heading' });
+    const button = el('Get started', { tag: 'BUTTON' });
+    const dialog = nest(el('', { role: 'dialog', fixed: true }), heading, button);
+    install([dialog, heading, button]);
+
+    expect(collectDialogDiagnostics()).toEqual([
+      { heading: 'A fresh look for WhatsApp Web', buttons: ['Get started'] },
+    ]);
+  });
+
   it('ignores a dialog that is not visible', () => {
     const heading = el("What's new on WhatsApp Web", { role: 'heading' });
     const dialog = nest(el('', { role: 'dialog', hidden: true }), heading);
@@ -6886,6 +11573,15 @@ describe('collectDialogDiagnostics (in-page dialog diagnostics)', () => {
     install([dialog, button]);
 
     expect(collectDialogDiagnostics()).toEqual([{ heading: "What's new on WhatsApp Web", buttons: ['Continue'] }]);
+  });
+
+  // The other half of the copy contract the probe spec pins: this is the label operators copy.
+  it('prints a multi-word button label with its whitespace runs collapsed', () => {
+    const button = el('Tudo\n  certo', { tag: 'BUTTON' });
+    const dialog = nest(el('', { role: 'dialog' }), button);
+    install([dialog, button]);
+
+    expect(collectDialogDiagnostics()).toEqual([{ heading: null, buttons: ['Tudo certo'] }]);
   });
 
   // Captured page text goes straight into the logs: a newline in it would forge extra log lines.
@@ -6955,7 +11651,7 @@ describe('WhatsAppWebJsAdapter account-restriction reporting', () => {
     const onDisconnected = jest.fn();
     (adapter as unknown as { client: unknown }).client = client;
     (adapter as unknown as { callbacks: unknown }).callbacks = { onAccountRestriction, onDisconnected };
-    (adapter as unknown as { setupEventHandlers: () => void }).setupEventHandlers();
+    (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.setupEventHandlers();
     return { client, onAccountRestriction, onDisconnected };
   };
 
@@ -7116,16 +11812,21 @@ describe('WhatsAppWebJsAdapter channel administration', () => {
     expect(channel).not.toHaveProperty('description');
   });
 
+  // The writes of a channel are sent in the page, which answers the status WhatsApp gave. What the page answers for each
+  // status is covered in wwebjs-channel-write-status.spec.ts.
   it('surfaces a refused delete rather than reporting success', async () => {
-    const deleteChannel = jest.fn().mockResolvedValue(false);
+    const evaluate = jest.fn().mockResolvedValue({ status: 403, local: true });
 
-    await expect(readyAdapter({ deleteChannel }).deleteChannel(CHANNEL)).rejects.toBeInstanceOf(EngineRefusedError);
+    await expect(readyAdapter({ pupPage: { evaluate } }).deleteChannel(CHANNEL)).rejects.toBeInstanceOf(
+      EngineRefusedError,
+    );
   });
 
   it('resolves a successful delete', async () => {
-    const deleteChannel = jest.fn().mockResolvedValue(true);
+    const evaluate = jest.fn().mockResolvedValue({ status: 200 });
 
-    await expect(readyAdapter({ deleteChannel }).deleteChannel(CHANNEL)).resolves.toBeUndefined();
+    await expect(readyAdapter({ pupPage: { evaluate } }).deleteChannel(CHANNEL)).resolves.toBeUndefined();
+    expect(evaluate).toHaveBeenCalledWith(runChannelWriteInPage, 'delete', CHANNEL);
   });
 
   // Mute lives on the Channel structure, reached through getChatById — the client itself has no
@@ -7133,20 +11834,26 @@ describe('WhatsAppWebJsAdapter channel administration', () => {
   it.each([
     [true, 'mute'],
     [false, 'unmute'],
-  ])('routes mute=%s to Channel.%s', async (mute, method) => {
-    const act = jest.fn().mockResolvedValue(true);
-    const getChatById = jest.fn().mockResolvedValue({ [method]: act });
+  ])('routes mute=%s to the %s write of the page', async (mute, write) => {
+    // The structure only has to exist, which is what tells a channel from a chat: the page sends the write.
+    const getChatById = jest.fn().mockResolvedValue({ [write]: jest.fn() });
+    const evaluate = jest.fn().mockResolvedValue({ status: 200 });
 
-    await expect(readyAdapter({ getChatById }).muteChannel(CHANNEL, mute)).resolves.toBeUndefined();
+    await expect(
+      readyAdapter({ getChatById, pupPage: { evaluate } }).muteChannel(CHANNEL, mute),
+    ).resolves.toBeUndefined();
 
     expect(getChatById).toHaveBeenCalledWith(CHANNEL);
-    expect(act).toHaveBeenCalled();
+    expect(evaluate).toHaveBeenCalledWith(runChannelWriteInPage, write, CHANNEL);
   });
 
   it('surfaces a refused mute rather than reporting success', async () => {
-    const getChatById = jest.fn().mockResolvedValue({ mute: jest.fn().mockResolvedValue(false) });
+    const getChatById = jest.fn().mockResolvedValue({ mute: jest.fn() });
+    const evaluate = jest.fn().mockResolvedValue({ status: 403 });
 
-    await expect(readyAdapter({ getChatById }).muteChannel(CHANNEL, true)).rejects.toBeInstanceOf(EngineRefusedError);
+    await expect(
+      readyAdapter({ getChatById, pupPage: { evaluate } }).muteChannel(CHANNEL, true),
+    ).rejects.toBeInstanceOf(EngineRefusedError);
   });
 
   // A non-channel chat has no mute() at all; that is a wrong-id error, not a refusal.
@@ -7167,18 +11874,20 @@ describe('WhatsAppWebJsAdapter group join-info', () => {
     (adapter as unknown as { client: unknown }).client = client;
     return adapter;
   };
+  /** A client whose page answers the preview job with `info` and the 200 of a read that went through. */
+  const previewing = (info: unknown) => ({ pupPage: { evaluate: jest.fn().mockResolvedValue({ status: 200, info }) } });
 
   it('maps the full shape, taking the disclosed member count', async () => {
-    const getInviteInfo = jest.fn().mockResolvedValue({
+    const raw = {
       id: { _serialized: '120363@g.us' },
       subject: 'Team',
       desc: 'Internal',
       owner: { _serialized: '628111@c.us' },
       creation: 1700000000,
       size: 42,
-    });
+    };
 
-    await expect(readyAdapter({ getInviteInfo }).getGroupJoinInfo('ABC')).resolves.toEqual({
+    await expect(readyAdapter(previewing(raw)).getGroupJoinInfo('ABC')).resolves.toEqual({
       id: '120363@g.us',
       name: 'Team',
       description: 'Internal',
@@ -7191,17 +11900,15 @@ describe('WhatsAppWebJsAdapter group join-info', () => {
   // Absent fields must not become empty strings or zeroes: "created at the epoch" and "owned by
   // nobody" are claims, and this engine never promised to report them.
   it('omits everything the engine did not report', async () => {
-    const getInviteInfo = jest.fn().mockResolvedValue({ id: '120363@g.us', subject: 'Team' });
-
-    const info = await readyAdapter({ getInviteInfo }).getGroupJoinInfo('ABC');
+    const info = await readyAdapter(previewing({ id: '120363@g.us', subject: 'Team' })).getGroupJoinInfo('ABC');
 
     expect(info).toEqual({ id: '120363@g.us', name: 'Team' });
   });
 
   it('falls back to a participants array when no count is disclosed', async () => {
-    const getInviteInfo = jest.fn().mockResolvedValue({ id: 'g@g.us', subject: 'T', participants: [{}, {}, {}] });
+    const raw = { id: 'g@g.us', subject: 'T', participants: [{}, {}, {}] };
 
-    await expect(readyAdapter({ getInviteInfo }).getGroupJoinInfo('ABC')).resolves.toMatchObject({
+    await expect(readyAdapter(previewing(raw)).getGroupJoinInfo('ABC')).resolves.toMatchObject({
       participantCount: 3,
     });
   });
@@ -7209,13 +11916,11 @@ describe('WhatsAppWebJsAdapter group join-info', () => {
   // No id means there is no group to describe — the invite was refused, which is a 404 rather than a
   // half-populated success.
   it.each([{}, null, { subject: 'Team' }])('reports %p as not-found', async raw => {
-    const getInviteInfo = jest.fn().mockResolvedValue(raw);
-
-    await expect(readyAdapter({ getInviteInfo }).getGroupJoinInfo('ABC')).rejects.toBeInstanceOf(GroupNotFoundError);
+    await expect(readyAdapter(previewing(raw)).getGroupJoinInfo('ABC')).rejects.toBeInstanceOf(GroupNotFoundError);
   });
 });
 
-// whatsapp-web.js reads the flag as `linkPreview === false ? undefined : true` (Client.js:1458), so
+// whatsapp-web.js reads the flag as `linkPreview === false ? undefined : true` (in Client.sendMessage), so
 // only an explicit false is worth forwarding — and forwarding it is what actually suppresses.
 describe('WhatsAppWebJsAdapter link preview', () => {
   const readyAdapter = (client: unknown): WhatsAppWebJsAdapter => {
@@ -7230,7 +11935,7 @@ describe('WhatsAppWebJsAdapter link preview', () => {
   it('forwards an explicit suppression', async () => {
     const sendMessage = jest.fn().mockResolvedValue({ id: { _serialized: 'M1' }, timestamp: 1 });
 
-    await readyAdapter({ sendMessage }).sendTextMessage('c@c.us', 'hi', undefined, { linkPreview: false });
+    await readyAdapter({ sendMessage }).sendTextMessage('6281200000003@c.us', 'hi', undefined, { linkPreview: false });
 
     expect(sentOptions(sendMessage)).toEqual({ linkPreview: false });
   });
@@ -7240,7 +11945,7 @@ describe('WhatsAppWebJsAdapter link preview', () => {
   it('sends no options object when the preview is merely allowed', async () => {
     const sendMessage = jest.fn().mockResolvedValue({ id: { _serialized: 'M1' }, timestamp: 1 });
 
-    await readyAdapter({ sendMessage }).sendTextMessage('c@c.us', 'hi', undefined, { linkPreview: true });
+    await readyAdapter({ sendMessage }).sendTextMessage('6281200000003@c.us', 'hi', undefined, { linkPreview: true });
 
     expect(sentOptions(sendMessage)).toBeUndefined();
   });
@@ -7248,9 +11953,11 @@ describe('WhatsAppWebJsAdapter link preview', () => {
   it('keeps mentions working alongside a suppression', async () => {
     const sendMessage = jest.fn().mockResolvedValue({ id: { _serialized: 'M1' }, timestamp: 1 });
 
-    await readyAdapter({ sendMessage }).sendTextMessage('c@c.us', 'hi', ['628@c.us'], { linkPreview: false });
+    await readyAdapter({ sendMessage }).sendTextMessage('6281200000003@c.us', 'hi', ['628123456789@c.us'], {
+      linkPreview: false,
+    });
 
-    expect(sentOptions(sendMessage)).toEqual({ mentions: ['628@c.us'], linkPreview: false });
+    expect(sentOptions(sendMessage)).toEqual({ mentions: ['628123456789@c.us'], linkPreview: false });
   });
 });
 
@@ -7264,7 +11971,7 @@ describe('WhatsAppWebJsAdapter custom link preview', () => {
     (adapter as unknown as { client: unknown }).client = { sendMessage };
 
     await expect(
-      adapter.sendTextMessage('c@c.us', 'hi', undefined, {
+      adapter.sendTextMessage('6281200000003@c.us', 'hi', undefined, {
         customPreview: { url: 'https://example.com', title: 'Example' },
       }),
     ).rejects.toThrow(/customPreview/);
@@ -7332,10 +12039,10 @@ describe('WhatsAppWebJsAdapter transport death is not a not-found', () => {
   const dead = (): Error => new Error('Protocol error (Runtime.callFunctionOn): Target closed');
 
   it('getGroupJoinInfo answers 503 for a dead page, 404 for a refused invite', async () => {
-    const transport = readyAdapter({ getInviteInfo: jest.fn().mockRejectedValue(dead()) });
+    const transport = readyAdapter({ pupPage: { evaluate: jest.fn().mockRejectedValue(dead()) } });
     await expect(transport.getGroupJoinInfo('CODE')).rejects.toBeInstanceOf(EngineTransportError);
 
-    const refused = readyAdapter({ getInviteInfo: jest.fn().mockRejectedValue(new Error('invite revoked')) });
+    const refused = readyAdapter({ pupPage: { evaluate: jest.fn().mockRejectedValue(new Error('invite revoked')) } });
     await expect(refused.getGroupJoinInfo('CODE')).rejects.toBeInstanceOf(GroupNotFoundError);
   });
 
@@ -7353,7 +12060,9 @@ describe('WhatsAppWebJsAdapter transport death is not a not-found', () => {
   // while the status still said READY, and the early-death signal never fired (#1081).
   it('getChats answers 503 for a dead page and feeds the death signal', async () => {
     const adapter = readyAdapter({
-      getChats: jest.fn().mockRejectedValue(new Error('Protocol error (Runtime.callFunctionOn): Target closed')),
+      pupPage: {
+        evaluate: jest.fn().mockRejectedValue(new Error('Protocol error (Runtime.callFunctionOn): Target closed')),
+      },
     });
 
     await expect(adapter.getChats()).rejects.toBeInstanceOf(EngineTransportError);
@@ -7362,7 +12071,7 @@ describe('WhatsAppWebJsAdapter transport death is not a not-found', () => {
 
   it('getChats rethrows a non-transport failure untouched', async () => {
     const boom = new TypeError("Cannot read properties of undefined (reading 'getChats')");
-    const adapter = readyAdapter({ getChats: jest.fn().mockRejectedValue(boom) });
+    const adapter = readyAdapter({ pupPage: { evaluate: jest.fn().mockRejectedValue(boom) } });
 
     await expect(adapter.getChats()).rejects.toBe(boom);
   });
@@ -7379,12 +12088,38 @@ describe('WhatsAppWebJsAdapter raw-id extraction hardening', () => {
   it('getChatsByLabel skips an undefined entry (deleted chat behind the label) instead of a 500', async () => {
     const getChatsByLabelId = jest
       .fn()
-      .mockResolvedValue([undefined, { id: { _serialized: '628111@c.us' }, name: 'Kept', isGroup: false }, { id: {} }]);
+      .mockResolvedValue([
+        undefined,
+        { id: { _serialized: '628111@c.us' }, name: 'Kept', isGroup: false, lastMessage: { type: 'image' } },
+        { id: {} },
+      ]);
 
     const result = await readyAdapter({ getChatsByLabelId }).getChatsByLabel('7');
 
     expect(result).toHaveLength(1);
     expect(result[0].id).toBe('628111@c.us');
+    expect(result[0].lastMessageType).toBe('image');
+  });
+
+  it('getChatsByLabel reports no last message type for a system notice or a contentless entry of an unlisted type', async () => {
+    const chat = (id: string, lastMessage: unknown) => ({
+      id: { _serialized: id },
+      name: id,
+      isGroup: true,
+      lastMessage,
+    });
+    const getChatsByLabelId = jest
+      .fn()
+      .mockResolvedValue([
+        chat('1@g.us', { type: 'gp2', body: '', hasMedia: false }),
+        chat('2@g.us', { type: 'new_engine_kind', body: '', hasMedia: false }),
+        chat('3@g.us', { type: 'interactive', body: '', hasMedia: false }),
+        chat('4@g.us', { type: 'new_engine_kind', body: 'text', hasMedia: false }),
+      ]);
+
+    const result = await readyAdapter({ getChatsByLabelId }).getChatsByLabel('7');
+
+    expect(result.map(c => c.lastMessageType)).toEqual([undefined, undefined, 'unknown', 'unknown']);
   });
 
   // getNumberId returns a raw page-context Wid; on a WA Web build that renamed _serialized to $1,
@@ -7398,6 +12133,82 @@ describe('WhatsAppWebJsAdapter raw-id extraction hardening', () => {
     const missing = readyAdapter({ getNumberId: jest.fn().mockResolvedValue(null) });
     await expect(missing.getNumberId('628111')).resolves.toBeNull();
     await expect(missing.checkNumberExists('628111')).resolves.toBe(false);
+  });
+
+  // The interface answers in the neutral dialect (`<phone>@c.us`), as the Baileys engine does. WhatsApp
+  // Web names a migrated contact by its lid, an engine-private id that the number check must not expose.
+  it.each([
+    ['a bare number', '628111'],
+    ['a phone id', '628111@c.us'],
+    ['a number with a plus', '+628111'],
+  ])('getNumberId answers %s of a migrated contact with the phone id, not its lid', async (_label, input) => {
+    const getNumberId = jest.fn().mockResolvedValue({ _serialized: '159442138038327@lid' });
+    const getContactLidAndPhone = jest.fn().mockResolvedValue([{ lid: '159442138038327@lid', pn: '628111@c.us' }]);
+    const adapter = readyAdapter({ getNumberId, getContactLidAndPhone });
+
+    await expect(adapter.getNumberId(input)).resolves.toBe('628111@c.us');
+    await expect(adapter.checkNumberExists(input)).resolves.toBe(true);
+    expect(getNumberId).toHaveBeenCalledWith('628111');
+    expect(getContactLidAndPhone).toHaveBeenCalledWith(['159442138038327@lid']);
+  });
+
+  // Brazil, Mexico and Argentina numbers exist on WhatsApp under another digit string than the one typed (the
+  // ninth digit). The number check reports the id WhatsApp knows, as the Baileys engine does.
+  it('getNumberId answers the phone WhatsApp holds for a migrated contact, not the digits typed', async () => {
+    const getNumberId = jest.fn().mockResolvedValue({ _serialized: '159442138038327@lid' });
+    const getContactLidAndPhone = jest
+      .fn()
+      .mockResolvedValue([{ lid: '159442138038327@lid', pn: '551187654321@c.us' }]);
+    const adapter = readyAdapter({ getNumberId, getContactLidAndPhone });
+
+    await expect(adapter.getNumberId('5511987654321')).resolves.toBe('551187654321@c.us');
+  });
+
+  it.each([
+    ['no mapping', []],
+    ['an empty phone', [{ lid: '159442138038327@lid', pn: '' }]],
+    ['no phone', [{ lid: '159442138038327@lid' }]],
+  ])('getNumberId keeps the typed number for a migrated contact WhatsApp Web has %s for', async (_label, mapping) => {
+    const getNumberId = jest.fn().mockResolvedValue({ _serialized: '159442138038327@lid' });
+    const adapter = readyAdapter({ getNumberId, getContactLidAndPhone: jest.fn().mockResolvedValue(mapping) });
+
+    await expect(adapter.getNumberId('+5511987654321')).resolves.toBe('5511987654321@c.us');
+  });
+
+  it('getNumberId does not read a phone for a contact that is not migrated', async () => {
+    const getNumberId = jest.fn().mockResolvedValue({ _serialized: '551187654321@c.us' });
+    const getContactLidAndPhone = jest.fn();
+    const adapter = readyAdapter({ getNumberId, getContactLidAndPhone });
+
+    await expect(adapter.getNumberId('5511987654321')).resolves.toBe('551187654321@c.us');
+    expect(getContactLidAndPhone).not.toHaveBeenCalled();
+  });
+
+  // The lookup already answered that the number exists; a failed read of its phone (a second page call that can
+  // run a second WhatsApp query) must not turn that answer into a 500.
+  it('getNumberId answers the typed number when the phone read fails, and logs it at debug', async () => {
+    const getNumberId = jest.fn().mockResolvedValue({ _serialized: '159442138038327@lid' });
+    const adapter = readyAdapter({
+      getNumberId,
+      getContactLidAndPhone: jest.fn().mockRejectedValue(new Error('Evaluation failed')),
+    });
+    const logger = (adapter as unknown as { logger: { debug: (m: string, meta?: unknown) => void } }).logger;
+    const debug = jest.spyOn(logger, 'debug').mockImplementation(() => undefined);
+
+    await expect(adapter.getNumberId('+5511987654321')).resolves.toBe('5511987654321@c.us');
+    expect(debug).toHaveBeenCalledWith(expect.stringContaining('phone'), { error: 'Error: Evaluation failed' });
+    // Existence is all checkNumberExists asks, so the phone read never reaches it.
+    await expect(adapter.checkNumberExists('5511987654321')).resolves.toBe(true);
+  });
+
+  it('getNumberId still answers 503 when the page dies during the phone read', async () => {
+    const getNumberId = jest.fn().mockResolvedValue({ _serialized: '159442138038327@lid' });
+    const adapter = readyAdapter({
+      getNumberId,
+      getContactLidAndPhone: jest.fn().mockRejectedValue(new Error('Protocol error: Target closed')),
+    });
+
+    await expect(adapter.getNumberId('5511987654321')).rejects.toBeInstanceOf(EngineTransportError);
   });
 
   it('getSubscribedChannels reads $1 on a renamed build, never the literal "undefined"', async () => {
@@ -7423,17 +12234,978 @@ describe('WhatsAppWebJsAdapter raw-id extraction hardening', () => {
   });
 
   it('getGroupJoinInfo reads id/owner via $1 on a renamed build instead of a false 404', async () => {
-    const getInviteInfo = jest.fn().mockResolvedValue({
-      id: { $1: '120363000@g.us' },
-      subject: 'G',
-      owner: { $1: '628111@c.us' },
-      size: 3,
-    });
+    const raw = { id: { $1: '120363000@g.us' }, subject: 'G', owner: { $1: '628111@c.us' }, size: 3 };
+    const evaluate = jest.fn().mockResolvedValue({ status: 200, info: raw });
 
-    const info = await readyAdapter({ getInviteInfo }).getGroupJoinInfo('CODE');
+    const info = await readyAdapter({ pupPage: { evaluate } }).getGroupJoinInfo('CODE');
 
     expect(info.id).toBe('120363000@g.us');
     expect(info.owner).toBe('628111@c.us');
     expect(info.participantCount).toBe(3);
+  });
+});
+
+/**
+ * The number check of a migrated contact through the library's own page code (Client.getNumberId,
+ * Client.getContactLidAndPhone and the injected WWebJS.enforceLidAndPnRetrieval) against a stand-in
+ * WhatsApp Web, counting the existence queries one check sends.
+ */
+describe('WhatsAppWebJsAdapter number check through the library page code', () => {
+  const g = globalThis as unknown as { window?: unknown };
+  const LID = '159442138038327@lid';
+  const PN = '551187654321@c.us';
+  afterEach(() => {
+    delete g.window;
+  });
+
+  /** The typed number exists under LID; `knownLocally` is whether the page already holds that lid's phone. */
+  function checkOn(page: { knownLocally: boolean; secondQuery?: 'fills' | 'throws' | 'absent' }) {
+    const wid = (id: string) => ({ _serialized: id, server: id.split('@')[1], user: id.split('@')[0] });
+    let mapped = page.knownLocally;
+    const queryWidExists = jest.fn((queried: { server: string }) => {
+      if (queried.server === 'lid') {
+        if (page.secondQuery === 'throws') return Promise.reject(new Error('query failed'));
+        if (page.secondQuery === 'absent') return Promise.resolve({});
+        mapped = true;
+      }
+      return Promise.resolve({ wid: wid(LID) });
+    });
+    const modules: Record<string, unknown> = {
+      WAWebWidFactory: { createWid: wid },
+      WAWebQueryExistsJob: { queryWidExists },
+      WAWebApiContact: { getPhoneNumber: () => (mapped ? wid(PN) : null), getCurrentLid: () => wid(LID) },
+    };
+    g.window = { require: (name: string) => modules[name] };
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    (require('whatsapp-web.js/src/util/Injected/Utils.js') as { LoadUtils: () => void }).LoadUtils();
+    const client = Object.assign(Object.create(Client.prototype) as object, {
+      pupPage: { evaluate: (fn: (...args: unknown[]) => unknown, ...args: unknown[]) => fn(...args) },
+    });
+    const adapter = new WhatsAppWebJsAdapter({ sessionId: 's', sessionDataPath: './data/sessions', puppeteer: {} });
+    (adapter as unknown as { status: EngineStatus }).status = EngineStatus.READY;
+    (adapter as unknown as { client: unknown }).client = client;
+    return { adapter, queryWidExists };
+  }
+
+  it('sends one query when the page already holds the phone of the lid', async () => {
+    const { adapter, queryWidExists } = checkOn({ knownLocally: true });
+    await expect(adapter.getNumberId('5511987654321')).resolves.toBe(PN);
+    expect(queryWidExists).toHaveBeenCalledTimes(1);
+  });
+
+  it('seeds an unknown lid from the page cache without replacing a newer shared phone or negative', async () => {
+    const pg = process.env.DATABASE_TYPE === 'postgres';
+    const server = {
+      type: 'postgres' as const,
+      host: process.env.DATABASE_HOST || '127.0.0.1',
+      port: Number(process.env.DATABASE_PORT || 5432),
+      username: process.env.DATABASE_USERNAME || 'openwa',
+      password: process.env.DATABASE_PASSWORD || 'openwa',
+      database: process.env.DATABASE_NAME || 'openwa',
+    };
+    const schema = `lid_lookup_${randomUUID().replace(/-/g, '')}`;
+    const admin = pg ? await new DataSource(server).initialize() : undefined;
+    if (admin) await admin.query(`CREATE SCHEMA "${schema}"`);
+    const entities = [LidMapping, Session];
+    const ds = await new DataSource(
+      pg
+        ? { ...server, schema, extra: { options: `-c search_path=${schema},public` }, entities, synchronize: true }
+        : { type: 'better-sqlite3', database: ':memory:', entities, synchronize: true },
+    ).initialize();
+    const [s1, s2] = ['00000001-0000-4000-8000-000000000000', '00000002-0000-4000-8000-000000000000'];
+    await ds.getRepository(Session).insert([s1, s2].map(id => ({ id, name: id, phone: '6290000000' })));
+    const repo = ds.getRepository(LidMapping);
+    const store = new LidMappingStoreService(repo);
+    const peer = new LidMappingStoreService(repo);
+    await store.onModuleInit();
+    await peer.onModuleInit();
+    const { adapter, queryWidExists } = checkOn({ knownLocally: true });
+    const engines = new EngineRegistry();
+    engines.set(s1, adapter);
+    const resolver = new SessionLidResolver(engines, store);
+    let clock = 0;
+    (resolver as unknown as { now: () => number }).now = () => clock;
+    const pending = new Set<Promise<boolean>>();
+    for (const method of ['remember', 'rememberIfUnknown'] as const) {
+      const real = store[method].bind(store);
+      jest.spyOn(store, method).mockImplementation((...args: Parameters<typeof store.remember>) => {
+        const promise = real(...(args as [string, string, string]));
+        pending.add(promise);
+        void promise.finally(() => pending.delete(promise));
+        return promise;
+      });
+    }
+    const settle = async () => {
+      for (let i = 0; i < 5; i++) {
+        await Promise.allSettled([...pending]);
+        await new Promise(resolve => setImmediate(resolve));
+      }
+    };
+    try {
+      await expect(resolver.resolveSenderPhone(s1, LID)).resolves.toBe('551187654321');
+      // The seed is written in the background, through a PostgreSQL round trip: wait for the row, not for turns.
+      await waitUntil(
+        async () => (await repo.findOne({ where: { lid: '159442138038327' } }))?.phone === '551187654321',
+      );
+      await settle();
+      expect(await repo.findOne({ where: { lid: '159442138038327' } })).toMatchObject({ phone: '551187654321' });
+      await peer.remember('159442138038327', '628222', s2);
+      await store.reload();
+      clock += 300_000;
+      await expect(resolver.resolveSenderPhone(s1, LID)).resolves.toBe('551187654321');
+      await settle();
+      expect(queryWidExists).not.toHaveBeenCalled();
+      expect(await repo.findOne({ where: { lid: '159442138038327' } })).toMatchObject({
+        phone: '628222',
+        sessionId: s2,
+      });
+      await peer.remember('159442138038327', null, s2);
+      await store.reload();
+      clock += 300_000;
+      await expect(resolver.resolveSenderPhone(s1, LID)).resolves.toBe('551187654321');
+      await settle();
+      expect(await repo.findOne({ where: { lid: '159442138038327' } })).toMatchObject({ phone: null });
+      for (const node of [store, peer]) {
+        const fence = new ChatScopeService(node);
+        const key = { allowedChats: [PN] };
+        expect(await fence.allows(key, LID)).toBe(false);
+        expect((await fence.scopeForFilter(key))!.allowed.has(LID)).toBe(false);
+      }
+      const restarted = new LidMappingStoreService(repo);
+      await restarted.onModuleInit();
+      expect(await restarted.findPhoneForLid(LID)).toBeNull();
+      await store.remember('159442138038327', '551187654321', s1);
+      const hidden = checkOn({ knownLocally: false, secondQuery: 'absent' });
+      engines.set(s1, hidden.adapter);
+      await expect(resolver.resolveSenderPhone(s1, LID)).resolves.toBeNull();
+      await waitUntil(async () => {
+        const row = await repo.findOne({ where: { lid: '159442138038327' } });
+        return row?.phone === null && row.sessionId === s1;
+      });
+      await settle();
+      expect(hidden.queryWidExists).toHaveBeenCalledTimes(1);
+      expect(await repo.findOne({ where: { lid: '159442138038327' } })).toMatchObject({ phone: null, sessionId: s1 });
+    } finally {
+      await ds.destroy();
+      if (admin) {
+        await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
+        await admin.destroy();
+      }
+    }
+  }, 60_000);
+
+  it('sends a second query when the page does not, and answers the phone it reads', async () => {
+    const { adapter, queryWidExists } = checkOn({ knownLocally: false, secondQuery: 'fills' });
+    await expect(adapter.getNumberId('5511987654321')).resolves.toBe(PN);
+    expect(queryWidExists).toHaveBeenCalledTimes(2);
+  });
+
+  it('answers the typed number when that second query fails', async () => {
+    const { adapter, queryWidExists } = checkOn({ knownLocally: false, secondQuery: 'throws' });
+    await expect(adapter.getNumberId('5511987654321')).resolves.toBe('5511987654321@c.us');
+    expect(queryWidExists).toHaveBeenCalledTimes(2);
+  });
+});
+
+/**
+ * WhatsApp Web keys a migrated contact's chat by its LID, so the picture lookup by its phone id can come back
+ * empty or fail where the LID form answers. The lookup is retried once by the LID the page already holds.
+ */
+describe('WhatsAppWebJsAdapter profile picture of a migrated contact', () => {
+  const PHONE = '628111@c.us';
+  const LID = '159442138038327@lid';
+  const URL = 'https://pps.whatsapp.net/v/avatar.jpg';
+  const readyAdapter = (client: unknown): WhatsAppWebJsAdapter => {
+    const adapter = new WhatsAppWebJsAdapter({ sessionId: 's', sessionDataPath: './data/sessions', puppeteer: {} });
+    (adapter as unknown as { status: EngineStatus }).status = EngineStatus.READY;
+    (adapter as unknown as { client: unknown }).client = client;
+    return adapter;
+  };
+  /** A client whose picture lookup answers per id (a value, or an Error to throw), on a page holding `lid`. */
+  const clientWith = (answers: Record<string, string | undefined | Error>, lid: string | null = LID) => {
+    const getProfilePicUrl = jest.fn((id: string) => {
+      const answer = answers[id];
+      return answer instanceof Error ? Promise.reject(answer) : Promise.resolve(answer);
+    });
+    const evaluate = jest.fn().mockResolvedValue(lid);
+    return { getProfilePicUrl, pupPage: { evaluate } };
+  };
+
+  it('answers the phone form without reading the LID when it works', async () => {
+    const client = clientWith({ [PHONE]: URL });
+    await expect(readyAdapter(client).getProfilePicture(PHONE)).resolves.toBe(URL);
+    expect(client.pupPage.evaluate).not.toHaveBeenCalled();
+    expect(client.getProfilePicUrl).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['answers nothing', undefined],
+    ['fails in the page', new Error("Cannot read properties of undefined (reading 'id')")],
+  ])('retries by the LID when the phone form %s', async (_label, phoneAnswer) => {
+    const client = clientWith({ [PHONE]: phoneAnswer, [LID]: URL });
+    await expect(readyAdapter(client).getProfilePicture(PHONE)).resolves.toBe(URL);
+    expect(client.pupPage.evaluate).toHaveBeenCalledWith(expect.any(Function), PHONE);
+    expect(client.getProfilePicUrl.mock.calls).toEqual([[PHONE], [LID]]);
+  });
+
+  it.each([
+    ['nothing, then nothing', undefined, undefined, null],
+    ['nothing, then a failure', undefined, new Error('lid lookup failed'), null],
+  ])('answers as before when both forms give %s', async (_label, phoneAnswer, lidAnswer, expected) => {
+    const client = clientWith({ [PHONE]: phoneAnswer, [LID]: lidAnswer });
+    await expect(readyAdapter(client).getProfilePicture(PHONE)).resolves.toBe(expected);
+    expect(client.getProfilePicUrl).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['nothing', undefined],
+    ['a failure', new Error('lid lookup failed')],
+  ])('answers 503 as before when the phone form fails and the LID form gives %s', async (_label, lidAnswer) => {
+    const client = clientWith({ [PHONE]: new Error('phone lookup failed'), [LID]: lidAnswer });
+    await expect(readyAdapter(client).getProfilePicture(PHONE)).rejects.toBeInstanceOf(EngineTransportError);
+    expect(client.getProfilePicUrl).toHaveBeenCalledTimes(2);
+  });
+
+  it('reports a page that dies during the retry and keeps the first answer', async () => {
+    const client = clientWith({
+      [PHONE]: undefined,
+      [LID]: new Error('Protocol error (Runtime.callFunctionOn): Target closed.'),
+    });
+    const adapter = readyAdapter(client);
+    const onDisconnected = jest.fn();
+    (adapter as unknown as { callbacks: unknown }).callbacks = { onDisconnected };
+    await expect(adapter.getProfilePicture(PHONE)).resolves.toBeNull();
+    expect(onDisconnected).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not retry when the page holds no LID for the phone', async () => {
+    const client = clientWith({ [PHONE]: undefined }, null);
+    await expect(readyAdapter(client).getProfilePicture(PHONE)).resolves.toBeNull();
+    expect(client.getProfilePicUrl).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not retry after a dead page or a protocol timeout', async () => {
+    for (const failure of [
+      new Error('Protocol error: Connection closed. Target closed'),
+      new Error("Runtime.callFunctionOn timed out. Increase the 'protocolTimeout' setting in launch/connect calls"),
+    ]) {
+      const client = clientWith({ [PHONE]: failure, [LID]: URL });
+      await expect(readyAdapter(client).getProfilePicture(PHONE)).rejects.toBeInstanceOf(EngineTransportError);
+      expect(client.pupPage.evaluate).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each([
+    ['a group', '120363000000000001@g.us'],
+    ['a LID', LID],
+  ])('does not retry for %s', async (_label, id) => {
+    const client = clientWith({ [id]: undefined });
+    await expect(readyAdapter(client).getProfilePicture(id)).resolves.toBeNull();
+    expect(client.pupPage.evaluate).not.toHaveBeenCalled();
+  });
+
+  describe('readCurrentLid, the in-page read', () => {
+    const g = globalThis as unknown as { window?: unknown };
+    afterEach(() => {
+      delete g.window;
+    });
+    const pageHolding = (lid: { _serialized?: string; $1?: string } | null) => {
+      const queryWidExists = jest.fn();
+      const getCurrentLid = jest.fn(() => lid);
+      const modules: Record<string, unknown> = {
+        WAWebWidFactory: { createWid: (id: string) => ({ _serialized: id }) },
+        WAWebApiContact: { getCurrentLid },
+        WAWebQueryExistsJob: { queryWidExists },
+      };
+      g.window = { require: (name: string) => modules[name] };
+      return { getCurrentLid, queryWidExists };
+    };
+
+    it('reads the LID the page holds for a phone id, in either property name, and queries nothing', () => {
+      const page = pageHolding({ _serialized: LID });
+      expect(readCurrentLid(PHONE)).toBe(LID);
+      expect(page.getCurrentLid).toHaveBeenCalledWith({ _serialized: PHONE });
+      expect(page.queryWidExists).not.toHaveBeenCalled();
+      pageHolding({ $1: LID });
+      expect(readCurrentLid(PHONE)).toBe(LID);
+    });
+
+    it('answers null when the page holds none', () => {
+      pageHolding(null);
+      expect(readCurrentLid(PHONE)).toBeNull();
+    });
+  });
+});
+
+// A chat, contact or group id belongs to a third party, and a serialized message id embeds the chat JID:
+// the per-action lines keep them out of info-level output and carry them as debug metadata only.
+describe('WhatsAppWebJsAdapter per-action log lines', () => {
+  const CHAT = '628123@c.us';
+  const MESSAGE_ID = `false_${CHAT}_3EB0ABC`;
+  const GROUP = '120363777000@g.us';
+
+  const readyAdapter = (client: unknown): WhatsAppWebJsAdapter => {
+    const adapter = new WhatsAppWebJsAdapter({ sessionId: 's', sessionDataPath: './data/sessions', puppeteer: {} });
+    (adapter as unknown as { status: EngineStatus }).status = EngineStatus.READY;
+    (adapter as unknown as { client: unknown }).client = client;
+    return adapter;
+  };
+
+  it.each<[string, () => unknown, (a: WhatsAppWebJsAdapter) => Promise<unknown>, string, string, object]>([
+    [
+      'deleteContact',
+      () => ({ deleteAddressbookContact: jest.fn().mockResolvedValue(undefined) }),
+      a => a.deleteContact(CHAT),
+      '628123',
+      'Deleted addressbook contact',
+      { contactId: CHAT },
+    ],
+    [
+      'blockContact',
+      () => ({
+        getContactLidAndPhone: jest.fn().mockResolvedValue([{ lid: '100000000000001@lid' }]),
+        getContactById: jest.fn().mockResolvedValue({ block: jest.fn().mockResolvedValue(true) }),
+      }),
+      a => a.blockContact(CHAT),
+      '628123',
+      'Blocked contact',
+      { contactId: CHAT },
+    ],
+    [
+      'reactToMessage',
+      () => ({
+        getChatById: jest.fn().mockResolvedValue({
+          fetchMessages: jest
+            .fn()
+            .mockResolvedValue([{ id: { _serialized: MESSAGE_ID }, react: jest.fn().mockResolvedValue(undefined) }]),
+        }),
+      }),
+      a => a.reactToMessage(CHAT, MESSAGE_ID, 'x'),
+      '628123',
+      'Reacted to message',
+      { messageId: MESSAGE_ID },
+    ],
+    [
+      'addLabelToChat',
+      () => ({
+        getChatById: jest.fn().mockResolvedValue({ getLabels: jest.fn().mockResolvedValue([]) }),
+        getLabels: jest.fn().mockResolvedValue([{ id: 'L1', name: 'L1', hexColor: '#fff' }]),
+        addOrRemoveLabels: jest.fn().mockResolvedValue(undefined),
+      }),
+      a => a.addLabelToChat(CHAT, 'L1'),
+      '628123',
+      'Added label to chat',
+      { labelId: 'L1', chatId: CHAT },
+    ],
+    [
+      'getGroupInviteCode',
+      () => ({
+        getChatById: jest.fn().mockResolvedValue({ isGroup: true, getInviteCode: jest.fn().mockResolvedValue('C0DE') }),
+        pupPage: { evaluate: jest.fn().mockResolvedValue('missing') },
+      }),
+      a => a.getGroupInviteCode(GROUP),
+      '120363777000',
+      'Got group invite code',
+      { groupId: GROUP },
+    ],
+  ])('%s logs the id at debug only', async (_name, client, call, id, message, meta) => {
+    const adapter = readyAdapter(client());
+    const logger = (adapter as unknown as { logger: { log: () => void; debug: () => void } }).logger;
+    const log = jest.spyOn(logger, 'log');
+    const debug = jest.spyOn(logger, 'debug').mockImplementation(() => undefined);
+
+    await call(adapter);
+
+    expect(JSON.stringify(log.mock.calls)).not.toContain(id);
+    expect(debug).toHaveBeenCalledWith(message, expect.objectContaining(meta));
+  });
+});
+
+describe('WhatsAppWebJsAdapter client event fencing and stuck-auth teardown', () => {
+  const newAdapter = (): WhatsAppWebJsAdapter =>
+    new WhatsAppWebJsAdapter({ sessionId: 'sess-fence', sessionDataPath: './data/sessions', puppeteer: {} });
+
+  const makeClient = (extra: Record<string, unknown> = {}) =>
+    Object.assign(new EventEmitter(), {
+      destroy: jest.fn().mockResolvedValue(undefined),
+      getState: jest.fn().mockResolvedValue(WAState.CONNECTED),
+      pupPage: { evaluate: jest.fn().mockResolvedValue(true) },
+      ...extra,
+    });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('ignores disconnected (including LOGOUT) and auth_failure from a superseded client', () => {
+    const rmSpy = jest.spyOn(fs.promises, 'rm').mockResolvedValue(undefined);
+    const adapter = newAdapter();
+    const oldClient = makeClient();
+    const newClient = makeClient();
+    const onDisconnected = jest.fn();
+    const onError = jest.fn();
+    const onCredentialTeardownStarted = jest.fn();
+    (adapter as unknown as { callbacks: unknown }).callbacks = {
+      onDisconnected,
+      onError,
+      onCredentialTeardownStarted,
+    };
+    (adapter as unknown as { client: unknown }).client = oldClient;
+    (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.setupEventHandlers();
+    (adapter as unknown as { status: EngineStatus }).status = EngineStatus.READY;
+    // Superseded by a newer client instance.
+    (adapter as unknown as { client: unknown }).client = newClient;
+
+    oldClient.emit('disconnected', 'LOGOUT');
+    oldClient.emit('auth_failure', 'stale');
+
+    expect(onCredentialTeardownStarted).not.toHaveBeenCalled();
+    expect(onDisconnected).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+    expect(adapter.getStatus()).toBe(EngineStatus.READY);
+    expect(rmSpy).not.toHaveBeenCalled();
+  });
+
+  it('ignores non-LOGOUT disconnected and auth_failure once this.client is null or finished', () => {
+    const adapter = newAdapter();
+    const client = makeClient();
+    const onDisconnected = jest.fn();
+    const onError = jest.fn();
+    (adapter as unknown as { callbacks: unknown }).callbacks = { onDisconnected, onError };
+    (adapter as unknown as { client: unknown }).client = client;
+    (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.setupEventHandlers();
+    (adapter as unknown as { status: EngineStatus }).status = EngineStatus.AUTHENTICATING;
+    // Client nulled while recovery or teardown is in progress.
+    (adapter as unknown as { client: unknown }).client = null;
+
+    client.emit('disconnected', 'NAVIGATION');
+    client.emit('auth_failure', 'late failure');
+
+    expect(onDisconnected).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+    expect(adapter.getStatus()).toBe(EngineStatus.AUTHENTICATING);
+  });
+
+  it('ignores duplicate or post-teardown auth_failure events', () => {
+    const adapter = newAdapter();
+    const client = makeClient();
+    const onError = jest.fn();
+    (adapter as unknown as { callbacks: unknown }).callbacks = { onError };
+    (adapter as unknown as { client: unknown }).client = client;
+    (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.setupEventHandlers();
+    (adapter as unknown as { status: EngineStatus }).status = EngineStatus.INITIALIZING;
+
+    client.emit('auth_failure', 'first');
+    client.emit('auth_failure', 'second');
+
+    expect(adapter.getStatus()).toBe(EngineStatus.FAILED);
+    expect(onError).toHaveBeenCalledTimes(1);
+
+    // Also ignored when teardown already latched on a fresh adapter.
+    const adapter2 = newAdapter();
+    const client2 = makeClient();
+    const onError2 = jest.fn();
+    (adapter2 as unknown as { callbacks: unknown }).callbacks = { onError: onError2 };
+    (adapter2 as unknown as { client: unknown }).client = client2;
+    (adapter2 as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.setupEventHandlers();
+    (adapter2 as unknown as { tearingDown: boolean }).tearingDown = true;
+
+    client2.emit('auth_failure', 'after teardown');
+    expect(onError2).not.toHaveBeenCalled();
+  });
+
+  it('skips stuck-auth recovery entirely when teardown is already in progress', async () => {
+    const rmSpy = jest.spyOn(fs.promises, 'rm').mockResolvedValue(undefined);
+    const adapter = newAdapter();
+    const claimStuckAuthRecovery = jest.fn(() => true);
+    const onDisconnected = jest.fn();
+    const onError = jest.fn();
+    (adapter as unknown as { callbacks: unknown }).callbacks = {
+      claimStuckAuthRecovery,
+      onDisconnected,
+      onError,
+    };
+    (adapter as unknown as { tearingDown: boolean }).tearingDown = true;
+
+    await (adapter as unknown as { recoverFromStuckAuth: () => Promise<void> }).recoverFromStuckAuth.call(adapter);
+
+    expect(claimStuckAuthRecovery).not.toHaveBeenCalled();
+    expect(rmSpy).not.toHaveBeenCalled();
+    expect(onDisconnected).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it('detaches listeners, marks credential teardown, and skips duplicate disconnect when torn down mid-removal', async () => {
+    let releaseRm!: () => void;
+    const rmSpy = jest.spyOn(fs.promises, 'rm').mockReturnValue(new Promise<void>(r => (releaseRm = r)));
+    const adapter = newAdapter();
+    const destroy = jest.fn().mockResolvedValue(undefined);
+    const kill = jest.fn();
+    const client = makeClient({
+      destroy,
+      pupBrowser: { process: () => ({ kill }) },
+    });
+    const onDisconnected = jest.fn();
+    const onCredentialTeardownStarted = jest.fn();
+    (adapter as unknown as { callbacks: unknown }).callbacks = {
+      claimStuckAuthRecovery: () => true,
+      onDisconnected,
+      onCredentialTeardownStarted,
+    };
+    (adapter as unknown as { client: unknown }).client = client;
+    (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.setupEventHandlers();
+    (adapter as unknown as { status: EngineStatus }).status = EngineStatus.AUTHENTICATING;
+
+    const recovery = (adapter as unknown as { recoverFromStuckAuth: () => Promise<void> }).recoverFromStuckAuth.call(
+      adapter,
+    );
+
+    // Listeners were detached and credential teardown was already marked before killing Chromium.
+    expect(client.listenerCount('disconnected')).toBe(0);
+    expect(client.listenerCount('auth_failure')).toBe(0);
+    expect(kill).toHaveBeenCalledWith('SIGKILL');
+    expect(adapter.getStatus()).toBe(EngineStatus.AUTHENTICATING);
+    expect(onCredentialTeardownStarted).toHaveBeenCalledTimes(1);
+
+    // A teardown lands while awaiting profile removal.
+    await adapter.destroy();
+    expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED);
+    releaseRm();
+    await recovery;
+
+    // Background client.destroy() still runs, status remains DISCONNECTED, and no duplicate onDisconnected fires.
+    expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED);
+    expect(destroy).toHaveBeenCalledTimes(1);
+    expect(onDisconnected).not.toHaveBeenCalled();
+    expect(rmSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('WhatsAppWebJsAdapter LID self-admin resolution in groups', () => {
+  const GROUP = '120363999000@g.us';
+  const SELF_PHONE = '628111222333';
+  const SELF_WID = `${SELF_PHONE}@c.us`;
+  const SELF_LID = '777888999@lid';
+
+  const makeReady = (client: unknown, lidMappingStore?: unknown): WhatsAppWebJsAdapter => {
+    const adapter = new WhatsAppWebJsAdapter({
+      sessionId: 'sess-lid-groups',
+      sessionDataPath: './data/sessions',
+      puppeteer: {},
+      ...(lidMappingStore ? { lidMappingStore: lidMappingStore as never } : {}),
+    });
+    (adapter as unknown as { status: EngineStatus }).status = EngineStatus.READY;
+    (adapter as unknown as { client: unknown }).client = client;
+    return adapter;
+  };
+
+  it('matches isSuperAdmin in getGroups and getGroupInfo without extra pupPage.evaluate when no @lid participants exist', async () => {
+    const evaluate = jest.fn().mockResolvedValueOnce([
+      {
+        id: { _serialized: GROUP, server: 'g.us', user: '120363999000' },
+        name: 'Phone Group',
+        isGroup: true,
+        groupMetadata: {
+          participants: [{ id: { _serialized: SELF_WID, user: SELF_PHONE }, isAdmin: false, isSuperAdmin: true }],
+        },
+      },
+    ]);
+    const getChatById = jest.fn().mockResolvedValue({
+      id: { _serialized: GROUP },
+      name: 'Phone Group',
+      isGroup: true,
+      participants: [{ id: { _serialized: SELF_WID, user: SELF_PHONE }, isAdmin: false, isSuperAdmin: true }],
+      groupMetadata: { announce: true },
+    });
+    const adapter = makeReady({
+      info: { wid: { _serialized: SELF_WID, user: SELF_PHONE } },
+      getChatById,
+      pupPage: { evaluate },
+    });
+
+    const groups = await adapter.getGroups();
+    expect(groups).toEqual([expect.objectContaining({ id: GROUP, isAdmin: true })]);
+    // Only the single readChatModels evaluate ran; no self-LID evaluate was invoked.
+    expect(evaluate).toHaveBeenCalledTimes(1);
+
+    const info = await adapter.getGroupInfo(GROUP);
+    expect(info?.isAnnounce).toBe(true);
+    expect(info?.isReadOnly).toBe(false);
+    expect(evaluate).toHaveBeenCalledTimes(1);
+  });
+
+  it('resolves self LID via client.info.lid, lidMappingStore, and lazy WAWebUserPrefsMeUser evaluate', async () => {
+    // 1. Via client.info.lid
+    const evaluate1 = jest.fn();
+    const adapter1 = makeReady({
+      info: { wid: { _serialized: SELF_WID, user: SELF_PHONE }, lid: { _serialized: SELF_LID } },
+      getChatById: jest.fn().mockResolvedValue({
+        id: { _serialized: GROUP },
+        name: 'LID Group',
+        isGroup: true,
+        participants: [{ id: { _serialized: SELF_LID, user: '777888999' }, isAdmin: true, isSuperAdmin: false }],
+        groupMetadata: { announce: true },
+      }),
+      pupPage: { evaluate: evaluate1 },
+    });
+    const info1 = await adapter1.getGroupInfo(GROUP);
+    expect(info1?.isReadOnly).toBe(false);
+    expect(evaluate1).not.toHaveBeenCalled();
+
+    // 2. Via async lidMappingStore.findLidsForPhone when sync lidsForPhone misses
+    const evaluate2 = jest.fn();
+    const lidStore2 = {
+      getCached: jest.fn(() => undefined),
+      resolveLid: jest.fn(() => null),
+      lidsForPhone: jest.fn(() => []),
+      findLidsForPhone: jest.fn().mockResolvedValue(['777888999']),
+      remember: jest.fn().mockResolvedValue(true),
+    };
+    const adapter2 = makeReady(
+      {
+        info: { wid: { _serialized: SELF_WID, user: SELF_PHONE } },
+        getChatById: jest.fn().mockResolvedValue({
+          id: { _serialized: GROUP },
+          name: 'LID Group',
+          isGroup: true,
+          participants: [{ id: { _serialized: SELF_LID, user: '777888999' }, isAdmin: false, isSuperAdmin: false }],
+          removeParticipants: jest.fn().mockResolvedValue({ status: 200 }),
+        }),
+        pupPage: { evaluate: evaluate2 },
+      },
+      lidStore2,
+    );
+    await expect(adapter2.removeParticipants(GROUP, ['628999000@c.us'])).rejects.toBeInstanceOf(EngineRefusedError);
+    expect(lidStore2.findLidsForPhone).toHaveBeenCalledWith(SELF_PHONE);
+    expect(evaluate2).not.toHaveBeenCalled();
+
+    // 3. Via lazy pupPage.evaluate reading WAWebUserPrefsMeUser, cached per Client and persisted via remember()
+    const g = globalThis as unknown as { window?: Record<string, unknown> };
+    g.window = {
+      require: (name: string) =>
+        name === 'WAWebUserPrefsMeUser' ? { getMaybeMeLidUser: () => ({ _serialized: SELF_LID }) } : undefined,
+    };
+    try {
+      const evaluate3 = jest.fn((fn: () => unknown) => Promise.resolve().then(() => fn()));
+      const lidStore3 = {
+        getCached: jest.fn(() => undefined),
+        resolveLid: jest.fn(() => null),
+        lidsForPhone: jest.fn(() => []),
+        findLidsForPhone: jest.fn().mockResolvedValue([]),
+        remember: jest.fn().mockResolvedValue(true),
+      };
+      const adapter3 = makeReady(
+        {
+          info: { wid: { _serialized: SELF_WID, user: SELF_PHONE } },
+          getChatById: jest.fn().mockResolvedValue({
+            id: { _serialized: GROUP },
+            name: 'LID Group',
+            isGroup: true,
+            participants: [{ id: { _serialized: SELF_LID, user: '777888999' }, isAdmin: true, isSuperAdmin: false }],
+            groupMetadata: { announce: true },
+          }),
+          pupPage: { evaluate: evaluate3 },
+        },
+        lidStore3,
+      );
+
+      const info3a = await adapter3.getGroupInfo(GROUP);
+      expect(info3a?.isReadOnly).toBe(false);
+      expect(evaluate3).toHaveBeenCalledTimes(1);
+      expect(lidStore3.remember).toHaveBeenCalledWith('777888999', SELF_PHONE, 'sess-lid-groups');
+
+      // Second call hits the per-Client WeakMap cache with zero additional pupPage.evaluate calls.
+      const info3b = await adapter3.getGroupInfo(GROUP);
+      expect(info3b?.isReadOnly).toBe(false);
+      expect(evaluate3).toHaveBeenCalledTimes(1);
+    } finally {
+      delete g.window;
+    }
+  });
+
+  it('resolves LID admin in getGroups for mixed phone and LID groups and refuses LID non-admin membership requests', async () => {
+    const GROUP_2 = '120363999001@g.us';
+    const g = globalThis as unknown as { window?: Record<string, unknown> };
+    g.window = {
+      require: (name: string) =>
+        name === 'WAWebUserPrefsMeUser' ? { getMaybeMeLidUser: () => ({ _serialized: SELF_LID }) } : undefined,
+    };
+    try {
+      const evaluate = jest.fn((fn: () => unknown) => {
+        if (fn.name === 'readChatModels') {
+          return Promise.resolve([
+            {
+              id: { _serialized: GROUP, server: 'g.us', user: '120363999000' },
+              name: 'Phone Group',
+              isGroup: true,
+              groupMetadata: {
+                participants: [
+                  {
+                    id: { _serialized: `${SELF_PHONE}@s.whatsapp.net`, user: SELF_PHONE },
+                    isAdmin: true,
+                    isSuperAdmin: false,
+                  },
+                ],
+              },
+            },
+            {
+              id: { _serialized: GROUP_2, server: 'g.us', user: '120363999001' },
+              name: 'LID Group',
+              isGroup: true,
+              groupMetadata: {
+                participants: [
+                  { id: { _serialized: SELF_LID, user: '777888999' }, isAdmin: false, isSuperAdmin: true },
+                ],
+              },
+            },
+          ]);
+        }
+        return Promise.resolve().then(() => fn());
+      });
+      const getGroupMembershipRequests = jest.fn().mockResolvedValue([]);
+      const approveGroupMembershipRequests = jest.fn().mockResolvedValue([]);
+      const adapter = makeReady({
+        info: { wid: { _serialized: SELF_WID, user: SELF_PHONE } },
+        pupPage: { evaluate },
+        getChatById: jest.fn().mockResolvedValue({
+          id: { _serialized: GROUP_2 },
+          name: 'LID Group',
+          isGroup: true,
+          participants: [{ id: { _serialized: SELF_LID, user: '777888999' }, isAdmin: false, isSuperAdmin: false }],
+        }),
+        getGroupMembershipRequests,
+        approveGroupMembershipRequests,
+      });
+
+      const groups = await adapter.getGroups();
+      expect(groups).toEqual([
+        expect.objectContaining({ id: GROUP, isAdmin: true }),
+        expect.objectContaining({ id: GROUP_2, isAdmin: true }),
+      ]);
+      // 1 call for readChatModels + 1 lazy self-LID call for GROUP_2.
+      expect(evaluate).toHaveBeenCalledTimes(2);
+
+      // Non-admin LID is refused on both membership-request reads and approve-all without hitting the library.
+      await expect(adapter.getGroupMembershipRequests(GROUP_2)).rejects.toBeInstanceOf(EngineRefusedError);
+      await expect(adapter.approveGroupMembershipRequests(GROUP_2)).rejects.toBeInstanceOf(EngineRefusedError);
+      expect(getGroupMembershipRequests).not.toHaveBeenCalled();
+      expect(approveGroupMembershipRequests).not.toHaveBeenCalled();
+      // Cached in WeakMap: still 2 evaluate calls total.
+      expect(evaluate).toHaveBeenCalledTimes(2);
+    } finally {
+      delete g.window;
+    }
+  });
+
+  it('does not cache null on transient errors, unloaded modules, or early-boot null LID, and caches once LID resolves', async () => {
+    const g = globalThis as unknown as { window?: Record<string, unknown> };
+    const evaluate = jest
+      .fn()
+      // 1st attempt: transient evaluation error (must not cache null)
+      .mockRejectedValueOnce(new Error('transient eval failure'))
+      // 2nd attempt: page mid-reload (window.require missing -> { ok: false })
+      .mockImplementationOnce((fn: () => unknown) => {
+        g.window = {};
+        return Promise.resolve().then(() => fn());
+      })
+      // 3rd attempt: window.require present, but WAWebUserPrefsMeUser still loading (returns undefined -> { ok: false })
+      .mockImplementationOnce((fn: () => unknown) => {
+        g.window = { require: () => undefined };
+        const res = fn();
+        expect(res).toEqual({ ok: false });
+        return Promise.resolve(res);
+      })
+      // 4th attempt: module loaded but getMaybeMeLidUser() returns null before LID hydrates (must not cache null)
+      .mockImplementationOnce((fn: () => unknown) => {
+        g.window = {
+          require: (name: string) => (name === 'WAWebUserPrefsMeUser' ? { getMaybeMeLidUser: () => null } : undefined),
+        };
+        return Promise.resolve().then(() => fn());
+      })
+      // 5th attempt: LID hydrated and returned (must cache permanently for this Client)
+      .mockImplementationOnce((fn: () => unknown) => {
+        g.window = {
+          require: (name: string) =>
+            name === 'WAWebUserPrefsMeUser' ? { getMaybeMeLidUser: () => ({ _serialized: SELF_LID }) } : undefined,
+        };
+        return Promise.resolve().then(() => fn());
+      });
+    try {
+      // Direct check on unloaded WAWebUserPrefsMeUser module.
+      g.window = { require: () => undefined };
+      expect(readSelfLidInPage()).toEqual({ ok: false });
+
+      const adapter = makeReady({
+        info: { wid: { _serialized: SELF_WID, user: SELF_PHONE } },
+        pupPage: { evaluate },
+        getChatById: jest.fn().mockResolvedValue({
+          id: { _serialized: GROUP },
+          name: 'LID Group',
+          isGroup: true,
+          participants: [{ id: { _serialized: SELF_LID, user: '777888999' }, isAdmin: true, isSuperAdmin: false }],
+          groupMetadata: { announce: true },
+        }),
+      });
+
+      const info1 = await adapter.getGroupInfo(GROUP);
+      expect(info1?.isReadOnly).toBe(true);
+      expect(evaluate).toHaveBeenCalledTimes(1);
+
+      const info2 = await adapter.getGroupInfo(GROUP);
+      expect(info2?.isReadOnly).toBe(true);
+      expect(evaluate).toHaveBeenCalledTimes(2);
+
+      const info3 = await adapter.getGroupInfo(GROUP);
+      expect(info3?.isReadOnly).toBe(true);
+      expect(evaluate).toHaveBeenCalledTimes(3);
+
+      const info4 = await adapter.getGroupInfo(GROUP);
+      expect(info4?.isReadOnly).toBe(true);
+      expect(evaluate).toHaveBeenCalledTimes(4);
+
+      // 5th call retries, resolves the LID, and caches it for subsequent calls.
+      const info5 = await adapter.getGroupInfo(GROUP);
+      expect(info5?.isReadOnly).toBe(false);
+      expect(evaluate).toHaveBeenCalledTimes(5);
+
+      const info6 = await adapter.getGroupInfo(GROUP);
+      expect(info6?.isReadOnly).toBe(false);
+      expect(evaluate).toHaveBeenCalledTimes(5);
+    } finally {
+      delete g.window;
+    }
+  });
+
+  it('throws EnginePageReloadingError when navigation lands during null self-LID read and retries cleanly after', async () => {
+    const g = globalThis as unknown as { window?: Record<string, unknown> };
+    let bumpNavigation!: () => void;
+    const evaluate = jest
+      .fn()
+      // 1st attempt: page navigates while getMaybeMeLidUser() returns null.
+      .mockImplementationOnce((fn: () => unknown) => {
+        g.window = {
+          require: (name: string) => (name === 'WAWebUserPrefsMeUser' ? { getMaybeMeLidUser: () => null } : undefined),
+        };
+        bumpNavigation();
+        return Promise.resolve().then(() => fn());
+      })
+      // 2nd attempt: page booted and returns the real LID.
+      .mockImplementationOnce((fn: () => unknown) => {
+        g.window = {
+          require: (name: string) =>
+            name === 'WAWebUserPrefsMeUser' ? { getMaybeMeLidUser: () => ({ _serialized: SELF_LID }) } : undefined,
+        };
+        return Promise.resolve().then(() => fn());
+      });
+    try {
+      const adapter = makeReady({
+        info: { wid: { _serialized: SELF_WID, user: SELF_PHONE } },
+        pupPage: { evaluate },
+        getChatById: jest.fn().mockResolvedValue({
+          id: { _serialized: GROUP },
+          name: 'LID Group',
+          isGroup: true,
+          participants: [{ id: { _serialized: SELF_LID, user: '777888999' }, isAdmin: true, isSuperAdmin: false }],
+          groupMetadata: { announce: true },
+        }),
+      });
+      const lifecycle = (adapter as unknown as { lifecycle: { navigationCount: number } }).lifecycle;
+      bumpNavigation = () => {
+        lifecycle.navigationCount++;
+      };
+
+      await expect(adapter.getGroupInfo(GROUP)).rejects.toBeInstanceOf(EnginePageReloadingError);
+      expect(evaluate).toHaveBeenCalledTimes(1);
+
+      // Next call retries without stale null cache and caches the resolved LID.
+      const info2 = await adapter.getGroupInfo(GROUP);
+      expect(info2?.isReadOnly).toBe(false);
+      expect(evaluate).toHaveBeenCalledTimes(2);
+
+      const info3 = await adapter.getGroupInfo(GROUP);
+      expect(info3?.isReadOnly).toBe(false);
+      expect(evaluate).toHaveBeenCalledTimes(2);
+    } finally {
+      delete g.window;
+    }
+  });
+
+  it('re-checks ensureReady after awaiting resolveSelfIds in refuseNonAdmin before mutating participants', async () => {
+    let releaseFindLids!: (lids: string[]) => void;
+    const removeParticipants = jest.fn().mockResolvedValue({ status: 200 });
+    const lidStore = {
+      getCached: jest.fn(() => undefined),
+      resolveLid: jest.fn(() => null),
+      lidsForPhone: jest.fn(() => []),
+      findLidsForPhone: jest.fn(
+        () =>
+          new Promise<string[]>(resolve => {
+            releaseFindLids = resolve;
+          }),
+      ),
+      remember: jest.fn().mockResolvedValue(true),
+    };
+    const adapter = makeReady(
+      {
+        info: { wid: { _serialized: SELF_WID, user: SELF_PHONE } },
+        getChatById: jest.fn().mockResolvedValue({
+          id: { _serialized: GROUP },
+          name: 'LID Group',
+          isGroup: true,
+          participants: [{ id: { _serialized: SELF_LID, user: '777888999' }, isAdmin: true, isSuperAdmin: false }],
+          removeParticipants,
+        }),
+      },
+      lidStore,
+    );
+
+    const op = adapter.removeParticipants(GROUP, ['628999000@c.us']);
+    while (!releaseFindLids) await new Promise(resolve => setImmediate(resolve));
+
+    // Adapter disconnects while async self-LID lookup is in flight.
+    (adapter as unknown as { status: EngineStatus }).status = EngineStatus.DISCONNECTED;
+    releaseFindLids(['777888999']);
+
+    await expect(op).rejects.toBeInstanceOf(EngineNotReadyError);
+    expect(removeParticipants).not.toHaveBeenCalled();
+  });
+
+  it('propagates navigation and transport-death errors from lazy self-LID evaluation without poisoning the cache', async () => {
+    const g = globalThis as unknown as { window?: Record<string, unknown> };
+    const evaluate = jest
+      .fn()
+      .mockRejectedValueOnce(new Error('Execution context was destroyed, most likely because of a navigation.'))
+      .mockRejectedValueOnce(new Error('Protocol error (Runtime.callFunctionOn): Target closed'))
+      .mockImplementationOnce((fn: () => unknown) => {
+        g.window = {
+          require: (name: string) =>
+            name === 'WAWebUserPrefsMeUser' ? { getMaybeMeLidUser: () => ({ _serialized: SELF_LID }) } : undefined,
+        };
+        return Promise.resolve().then(() => fn());
+      });
+    try {
+      const adapter = makeReady({
+        info: { wid: { _serialized: SELF_WID, user: SELF_PHONE } },
+        pupPage: { evaluate, isClosed: () => false },
+        getChatById: jest.fn().mockResolvedValue({
+          id: { _serialized: GROUP },
+          name: 'LID Group',
+          isGroup: true,
+          participants: [{ id: { _serialized: SELF_LID, user: '777888999' }, isAdmin: true, isSuperAdmin: false }],
+          groupMetadata: { announce: true },
+        }),
+      });
+
+      await expect(adapter.getGroupInfo(GROUP)).rejects.toBeInstanceOf(EnginePageReloadingError);
+      await expect(adapter.getGroupInfo(GROUP)).rejects.toBeInstanceOf(EngineTransportError);
+
+      // Re-mark ready (after transport death test) and confirm selfLidCache was not poisoned by either error.
+      (adapter as unknown as { status: EngineStatus }).status = EngineStatus.READY;
+      const info = await adapter.getGroupInfo(GROUP);
+      expect(info?.isReadOnly).toBe(false);
+      expect(evaluate).toHaveBeenCalledTimes(3);
+    } finally {
+      delete g.window;
+    }
   });
 });

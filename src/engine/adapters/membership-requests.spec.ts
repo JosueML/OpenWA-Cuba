@@ -144,7 +144,7 @@ describe('WwebjsGroups membership requests', () => {
   ])('%ss a bare phone number after qualifying it, like every other participant write', async (_action, method) => {
     // GroupService.assertAddressableParticipants blesses a bare number, and the three other
     // participant paths in this file qualify it before the engine sees it. Unqualified it reaches
-    // the page's `requesterIds.map(createWid)` (Injected/Utils.js:1540-1542), which upstream never
+    // the page's `requesterIds.map(createWid)` (in `WWebJS.membershipRequestAction`), which upstream never
     // does itself — Client.js appends '@c.us' before its own createWid calls — so the caller got an
     // undiagnosable 500 on whatsapp-web.js for input that succeeds on Baileys.
     const { groups, client } = makeWwebjsGroups();
@@ -160,7 +160,7 @@ describe('WwebjsGroups membership requests', () => {
 
   it('reports the code-less ServerStatusCodeError entry as a FAILURE, not a success', async () => {
     // The page util's non-success RPC branch pushes {requesterId, message: 'ServerStatusCodeError'}
-    // with NO error code (Injected/Utils.js:1637-1648) — reading "no error field" as success would
+    // with NO error code (in `WWebJS.membershipRequestAction`) — reading "no error field" as success would
     // sell a server failure as an approval.
     const { groups, client } = makeWwebjsGroups();
     client.approveGroupMembershipRequests.mockResolvedValue([
@@ -225,16 +225,33 @@ function makeBaileysGroups(): { groups: BaileysGroups; sock: BaileysSockStub } {
   };
   const host: BaileysGroupsHost = {
     ensureReady: jest.fn(),
+    sessionProxyUrl: () => undefined,
     getSocket: () => sock as unknown as WASocket,
     logger,
     toNeutralJid: jid => jid.replace('@s.whatsapp.net', '@c.us'),
     toEngineJid: jid => jid.replace('@c.us', '@s.whatsapp.net'),
     normalizedSelfJid: () => '628999@c.us',
+    addLidMappings: jest.fn(),
   };
   return { groups: new BaileysGroups(host), sock };
 }
 
 describe('BaileysGroups membership requests', () => {
+  it.each([
+    ['listing', (g: BaileysGroups) => g.getGroupMembershipRequests('120363@g.us')],
+    ['acting on every pending request', (g: BaileysGroups) => g.approveGroupMembershipRequests('120363@g.us')],
+    [
+      'acting on named requesters',
+      (g: BaileysGroups) => g.rejectGroupMembershipRequests('120363@g.us', ['628111@c.us']),
+    ],
+  ])('answers GroupNotFoundError when WhatsApp reports the group gone (404) while %s', async (_n, call) => {
+    const { groups, sock } = makeBaileysGroups();
+    const gone = Object.assign(new Error('item-not-found'), { data: 404 });
+    sock.groupRequestParticipantsList.mockRejectedValue(gone);
+    sock.groupRequestParticipantsUpdate.mockRejectedValue(gone);
+    await expect(call(groups)).rejects.toBeInstanceOf(GroupNotFoundError);
+  });
+
   it('lists membership requests, neutralising jids and parsing the stringly wire attrs', async () => {
     const { groups, sock } = makeBaileysGroups();
     sock.groupRequestParticipantsList.mockResolvedValue([

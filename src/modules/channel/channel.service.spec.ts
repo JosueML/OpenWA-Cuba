@@ -1,7 +1,10 @@
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { ChannelService } from './channel.service';
+import { ChannelNotFoundError } from '../../common/errors/channel-not-found.error';
 import { EngineRegistry } from '../../engine/engine-registry.service';
 import { IWhatsAppEngine } from '../../engine/interfaces/whatsapp-engine.interface';
+import { WwebjsChannels } from '../../engine/adapters/wwebjs-channels';
+import type { WwebjsEngineHost } from '../../engine/adapters/wwebjs-host';
 
 describe('ChannelService', () => {
   const makeService = (engine: Partial<IWhatsAppEngine> | undefined) => {
@@ -14,15 +17,59 @@ describe('ChannelService', () => {
     expect(() => makeService(undefined).getSubscribedChannels('s1')).toThrow(BadRequestException);
   });
 
+  const CHANNEL = '120363000000000000@newsletter';
+
   it('maps a missing channel to 404', async () => {
-    const svc = makeService({ getChannelById: jest.fn().mockResolvedValue(null) });
-    await expect(svc.getChannelById('s1', 'ch404')).rejects.toBeInstanceOf(NotFoundException);
+    const getChannelById = jest.fn().mockResolvedValue(null);
+    const svc = makeService({ getChannelById });
+    await expect(svc.getChannelById('s1', CHANNEL)).rejects.toBeInstanceOf(NotFoundException);
+    expect(getChannelById).toHaveBeenCalledWith(CHANNEL);
+  });
+
+  // whatsapp-web.js refuses a bare id in the page, which answered 400 for what both reads answered 404 before, and
+  // Baileys asked WhatsApp about it. The reads refuse it as every other channel route does.
+  it.each(['120363401234567890', '120363401234567890@g.us', '628123456789@c.us'])(
+    'reads refuse %j, which is no channel id, with 404 and never reach the engine',
+    async id => {
+      const getChannelById = jest.fn().mockResolvedValue({ id, name: 'News' });
+      const getChannelMessages = jest.fn().mockResolvedValue([]);
+      const svc = makeService({ getChannelById, getChannelMessages });
+
+      await expect(svc.getChannelById('s1', id)).rejects.toThrow(ChannelNotFoundError);
+      await expect(async () => svc.getChannelMessages('s1', id)).rejects.toThrow(ChannelNotFoundError);
+      expect(getChannelById).not.toHaveBeenCalled();
+      expect(getChannelMessages).not.toHaveBeenCalled();
+    },
+  );
+
+  // WhatsApp writes a channel id in lower case and whatsapp-web.js reads one in any case: the writes refused
+  // `@NEWSLETTER` with a 404 while the reads served it.
+  const UPPER = '120363401234567890@NEWSLETTER';
+  it.each([
+    ['getChannelById', (svc: ChannelService) => svc.getChannelById('s1', UPPER)],
+    ['getChannelMessages', (svc: ChannelService) => svc.getChannelMessages('s1', UPPER)],
+    ['deleteChannel', (svc: ChannelService) => svc.deleteChannel('s1', UPPER)],
+    ['muteChannel', (svc: ChannelService) => svc.muteChannel('s1', UPPER, true)],
+    ['unsubscribeFromChannel', (svc: ChannelService) => svc.unsubscribeFromChannel('s1', UPPER)],
+    ['demoteChannelAdmin', (svc: ChannelService) => svc.demoteChannelAdmin('s1', UPPER, '628123456789@c.us')],
+    [
+      'transferChannelOwnership',
+      (svc: ChannelService) => svc.transferChannelOwnership('s1', UPPER, '628123456789@c.us'),
+    ],
+  ] as const)('%s takes a channel id in any case and hands the engine its lower case', async (method, call) => {
+    const engineCall = jest
+      .fn<Promise<unknown>, [string, ...unknown[]]>()
+      .mockResolvedValue({ id: UPPER.toLowerCase(), name: 'News' });
+
+    await call(makeService({ [method]: engineCall }));
+
+    expect(engineCall.mock.calls.map(([id]) => id)).toStrictEqual(['120363401234567890@newsletter']);
   });
 
   it('forwards an optional message limit to the engine', async () => {
     const getChannelMessages = jest.fn().mockResolvedValue([]);
-    await makeService({ getChannelMessages }).getChannelMessages('s1', 'ch1', 25);
-    expect(getChannelMessages).toHaveBeenCalledWith('ch1', 25);
+    await makeService({ getChannelMessages }).getChannelMessages('s1', CHANNEL, 25);
+    expect(getChannelMessages).toHaveBeenCalledWith(CHANNEL, 25);
   });
 
   // The wwjs engine treats a limit < 1 as "no limit" (fail-open): the service clamps the window
@@ -40,8 +87,26 @@ describe('ChannelService', () => {
     [30.7, 30],
   ])('clamps limit %s to %i before calling the engine', async (input, expected) => {
     const getChannelMessages = jest.fn().mockResolvedValue([]);
-    await makeService({ getChannelMessages }).getChannelMessages('s1', 'ch1', input);
-    expect(getChannelMessages).toHaveBeenCalledWith('ch1', expected);
+    await makeService({ getChannelMessages }).getChannelMessages('s1', CHANNEL, input);
+    expect(getChannelMessages).toHaveBeenCalledWith(CHANNEL, expected);
+  });
+
+  it('answers a created channel without a description when the body sent null', async () => {
+    const create = jest.fn().mockResolvedValue({ nid: { _serialized: '120363000@newsletter' }, title: 'News' });
+    const host = {
+      ensureReady: jest.fn(),
+      getClient: () => ({ createChannel: create }),
+      isPageTransportError: () => false,
+      reportIfPageTransportError: jest.fn(),
+      logger: { debug: jest.fn(), warn: jest.fn() },
+    } as unknown as WwebjsEngineHost;
+    const channels = new WwebjsChannels(host);
+    const svc = makeService({ createChannel: (name, description) => channels.createChannel(name, description) });
+
+    const created = await svc.createChannel('s1', 'News', null as unknown as string);
+
+    expect(create).toHaveBeenCalledWith('News', {});
+    expect(created).toEqual({ id: '120363000@newsletter', name: 'News' });
   });
 
   it('demoteChannelAdmin forwards the channel and user to the engine, dropping the sessionId', async () => {
@@ -108,4 +173,39 @@ describe('ChannelService', () => {
       expect(engineMethod).toHaveBeenCalledWith('ch1@newsletter', '628123456789@c.us');
     },
   );
+
+  // whatsapp-web.js resolves a non-channel id to an ordinary chat (creating one if needed) before
+  // these calls fail, so a chat id must be refused before it reaches the engine.
+  it.each(['deleteChannel', 'unsubscribeFromChannel'] as const)(
+    '%s refuses an id that is not a channel with 404 and never reaches the engine',
+    method => {
+      const engineCall = jest.fn().mockResolvedValue(undefined);
+      const svc = makeService({ [method]: engineCall });
+      for (const id of ['628123456789@c.us', '120363000000000000@g.us']) {
+        expect(() => svc[method]('s1', id)).toThrow(ChannelNotFoundError);
+      }
+      expect(engineCall).not.toHaveBeenCalled();
+    },
+  );
+
+  // Baileys has no adapter guard on mute, so without this the same id answered 404 on one engine
+  // and 403 or 500 on the other.
+  it('muteChannel refuses an id that is not a channel with 404 and never reaches the engine', () => {
+    const muteChannel = jest.fn().mockResolvedValue(undefined);
+    const svc = makeService({ muteChannel });
+    expect(() => svc.muteChannel('s1', '628123456789@c.us', true)).toThrow(ChannelNotFoundError);
+    expect(muteChannel).not.toHaveBeenCalled();
+  });
+
+  it('muteChannel forwards a channel id', async () => {
+    const muteChannel = jest.fn().mockResolvedValue(undefined);
+    await makeService({ muteChannel }).muteChannel('s1', '120363000000000000@newsletter', false);
+    expect(muteChannel).toHaveBeenCalledWith('120363000000000000@newsletter', false);
+  });
+
+  it.each(['deleteChannel', 'unsubscribeFromChannel'] as const)('%s forwards a channel id', async method => {
+    const engineCall = jest.fn().mockResolvedValue(undefined);
+    await makeService({ [method]: engineCall })[method]('s1', '120363000000000000@newsletter');
+    expect(engineCall).toHaveBeenCalledWith('120363000000000000@newsletter');
+  });
 });

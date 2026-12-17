@@ -10,15 +10,19 @@ import { encodeSegment } from '../http.js';
 import type { BinaryResponse } from '../http.js';
 import type { OpenWAClient } from '../client.js';
 import type {
+  AlbumResponse,
+  BatchCancelResponse,
   BatchStatusResponse,
   BulkMessageResponse,
   ChatHistoryMessage,
+  ClickButtonRequest,
   DeleteMessageRequest,
   EditMessageRequest,
   ForwardMessageRequest,
   ListMessagesQuery,
   MessageHistoryQuery,
   MessageListResponse,
+  MessageReceiptsResponse,
   MessageResponse,
   PinMessageRequest,
   ReactionRecord,
@@ -27,6 +31,7 @@ import type {
   SendBulkRequest,
   SendContactRequest,
   SendLocationRequest,
+  SendAlbumRequest,
   SendAudioRequest,
   SendMediaRequest,
   StarMessageRequest,
@@ -51,91 +56,120 @@ export class MessagesResource {
   }
 
   /** Send a text message. */
-  sendText(sessionId: string, body: SendTextRequest): Promise<MessageResponse> {
+  sendText(sessionId: string, body: SendTextRequest, idempotencyKey?: string): Promise<MessageResponse> {
     return this.client.request<MessageResponse>({
       method: 'POST',
       path: `/api/sessions/${encodeSegment(sessionId)}/messages/send-text`,
       body,
-    });
+    }, idempotencyKey);
   }
 
   /** Send an image (url or base64). */
-  sendImage(sessionId: string, body: SendMediaRequest): Promise<MessageResponse> {
-    return this.client.sendMedia(sessionId, 'send-image', body);
+  sendImage(sessionId: string, body: SendMediaRequest, idempotencyKey?: string): Promise<MessageResponse> {
+    return this.client.sendMedia(sessionId, 'send-image', body, idempotencyKey);
+  }
+
+  /**
+   * Send 2 to 30 photos as one album. Baileys only (whatsapp-web.js answers 501). On a 409 with code
+   * `ALBUM_PARTIALLY_SENT` the error's `body` lists the photos that went out: check the chat rather than sending the
+   * whole album again. An album takes as long as all its uploads, which can pass the client's default 30 s
+   * `timeoutMs`: raise it for a long album, and pass an idempotency key so a retry cannot send it twice.
+   */
+  sendAlbum(sessionId: string, body: SendAlbumRequest, idempotencyKey?: string): Promise<AlbumResponse> {
+    return this.client.request<AlbumResponse>({
+      method: 'POST',
+      path: `/api/sessions/${encodeSegment(sessionId)}/messages/send-album`,
+      body,
+    }, idempotencyKey);
   }
 
   /** Send a video (url or base64). */
-  sendVideo(sessionId: string, body: SendMediaRequest): Promise<MessageResponse> {
-    return this.client.sendMedia(sessionId, 'send-video', body);
+  sendVideo(sessionId: string, body: SendMediaRequest, idempotencyKey?: string): Promise<MessageResponse> {
+    return this.client.sendMedia(sessionId, 'send-video', body, idempotencyKey);
   }
 
   /** Send an audio file (url or base64). */
-  sendAudio(sessionId: string, body: SendAudioRequest): Promise<MessageResponse> {
-    return this.client.sendMedia(sessionId, 'send-audio', body);
+  sendAudio(sessionId: string, body: SendAudioRequest, idempotencyKey?: string): Promise<MessageResponse> {
+    return this.client.sendMedia(sessionId, 'send-audio', body, idempotencyKey);
   }
 
-  /** Send a document (url or base64; `filename` required). */
-  sendDocument(sessionId: string, body: SendMediaRequest): Promise<MessageResponse> {
-    return this.client.sendMedia(sessionId, 'send-document', body);
+  /**
+   * Send a document (url or base64). `filename` is optional and is the name the recipient sees;
+   * without it the gateway uses `"file"`, or the URL basename for a URL send on whatsapp-web.js.
+   */
+  sendDocument(sessionId: string, body: SendMediaRequest, idempotencyKey?: string): Promise<MessageResponse> {
+    return this.client.sendMedia(sessionId, 'send-document', body, idempotencyKey);
   }
 
   /** Send a sticker (url or base64). */
-  sendSticker(sessionId: string, body: SendMediaRequest): Promise<MessageResponse> {
-    return this.client.sendMedia(sessionId, 'send-sticker', body);
+  sendSticker(sessionId: string, body: SendMediaRequest, idempotencyKey?: string): Promise<MessageResponse> {
+    return this.client.sendMedia(sessionId, 'send-sticker', body, idempotencyKey);
   }
 
   /** Send a location. */
-  sendLocation(sessionId: string, body: SendLocationRequest): Promise<MessageResponse> {
+  sendLocation(sessionId: string, body: SendLocationRequest, idempotencyKey?: string): Promise<MessageResponse> {
     return this.client.request<MessageResponse>({
       method: 'POST',
       path: `/api/sessions/${encodeSegment(sessionId)}/messages/send-location`,
       body,
-    });
+    }, idempotencyKey);
   }
 
   /** Send a contact card. */
-  sendContact(sessionId: string, body: SendContactRequest): Promise<MessageResponse> {
+  sendContact(sessionId: string, body: SendContactRequest, idempotencyKey?: string): Promise<MessageResponse> {
     return this.client.request<MessageResponse>({
       method: 'POST',
       path: `/api/sessions/${encodeSegment(sessionId)}/messages/send-contact`,
       body,
-    });
+    }, idempotencyKey);
   }
 
   /** Render and send a stored message template. */
-  sendTemplate(sessionId: string, body: SendTemplateRequest): Promise<MessageResponse> {
+  sendTemplate(sessionId: string, body: SendTemplateRequest, idempotencyKey?: string): Promise<MessageResponse> {
     return this.client.request<MessageResponse>({
       method: 'POST',
       path: `/api/sessions/${encodeSegment(sessionId)}/messages/send-template`,
       body,
-    });
+    }, idempotencyKey);
   }
 
   /** Send a native WhatsApp poll (2–12 options). */
-  sendPoll(sessionId: string, body: SendPollRequest): Promise<MessageResponse> {
+  sendPoll(sessionId: string, body: SendPollRequest, idempotencyKey?: string): Promise<MessageResponse> {
     return this.client.request<MessageResponse>({
       method: 'POST',
       path: `/api/sessions/${encodeSegment(sessionId)}/messages/send-poll`,
       body,
-    });
+    }, idempotencyKey);
   }
 
   /** Reply to a specific message. */
-  reply(sessionId: string, body: ReplyMessageRequest): Promise<MessageResponse> {
+  reply(sessionId: string, body: ReplyMessageRequest, idempotencyKey?: string): Promise<MessageResponse> {
     return this.client.request<MessageResponse>({
       method: 'POST',
       path: `/api/sessions/${encodeSegment(sessionId)}/messages/reply`,
       body,
-    });
+    }, idempotencyKey);
+  }
+
+  /**
+   * Click a button on a WhatsApp Business prompt. Baileys only (whatsapp-web.js returns 501).
+   * Sends a structured reply proto quoted to the prompt, not a native UI tap.
+   */
+  clickButton(sessionId: string, body: ClickButtonRequest, idempotencyKey?: string): Promise<MessageResponse> {
+    return this.client.request<MessageResponse>({
+      method: 'POST',
+      path: `/api/sessions/${encodeSegment(sessionId)}/messages/click-button`,
+      body,
+    }, idempotencyKey);
   }
 
   /** Forward a message to another chat. */
-  forward(sessionId: string, body: ForwardMessageRequest): Promise<MessageResponse> {
+  forward(sessionId: string, body: ForwardMessageRequest, idempotencyKey?: string): Promise<MessageResponse> {
     return this.client.request<MessageResponse>({
       method: 'POST',
       path: `/api/sessions/${encodeSegment(sessionId)}/messages/forward`,
       body,
-    });
+    }, idempotencyKey);
   }
 
   /** React to a message (empty `emoji` removes the reaction). */
@@ -165,7 +199,7 @@ export class MessagesResource {
     });
   }
 
-  /** Get the message history for a chat (read live from WhatsApp). */
+  /** Get the message history for a chat (read live from WhatsApp). **whatsapp-web.js only**: Baileys answers 501. */
   history(sessionId: string, chatId: string, query?: MessageHistoryQuery): Promise<ChatHistoryMessage[]> {
     return this.client.request<ChatHistoryMessage[]>({
       method: 'GET',
@@ -174,11 +208,22 @@ export class MessagesResource {
     });
   }
 
-  /** Get reactions for a specific message. */
+  /** Get reactions for a specific message. **whatsapp-web.js only**: Baileys answers 501. */
   reactions(sessionId: string, chatId: string, messageId: string): Promise<ReactionRecord[]> {
     return this.client.request<ReactionRecord[]>({
       method: 'GET',
       path: `/api/sessions/${encodeSegment(sessionId)}/messages/${encodeSegment(chatId)}/${encodeSegment(messageId)}/reactions`,
+    });
+  }
+
+  /**
+   * Get who received, read and played a message the account sent; `messageId` is the full serialized id.
+   * **whatsapp-web.js only**: Baileys answers 501.
+   */
+  receipts(sessionId: string, chatId: string, messageId: string): Promise<MessageReceiptsResponse> {
+    return this.client.request<MessageReceiptsResponse>({
+      method: 'GET',
+      path: `/api/sessions/${encodeSegment(sessionId)}/messages/${encodeSegment(chatId)}/${encodeSegment(messageId)}/receipts`,
     });
   }
 
@@ -259,8 +304,8 @@ export class MessagesResource {
   }
 
   /** Cancel a running batch. Requires an OPERATOR-level key. */
-  cancelBatch(sessionId: string, batchId: string): Promise<BatchStatusResponse> {
-    return this.client.request<BatchStatusResponse>({
+  cancelBatch(sessionId: string, batchId: string): Promise<BatchCancelResponse> {
+    return this.client.request<BatchCancelResponse>({
       method: 'POST',
       path: `/api/sessions/${encodeSegment(sessionId)}/messages/batch/${encodeSegment(batchId)}/cancel`,
     });

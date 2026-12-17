@@ -56,7 +56,7 @@ describe('PluginLoaderService — a plugin loaded from the legacy plugins direct
   const makeLoader = (): LoaderWithFakeSandbox =>
     new LoaderWithFakeSandbox(config, new HookManager(), storage, {} as unknown as ModuleRef);
 
-  beforeEach(() => {
+  beforeEach(async () => {
     loadedMainPaths.length = 0;
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owa-legacy-dir-'));
     configuredDir = path.join(tmpDir, 'data', 'plugins');
@@ -75,7 +75,7 @@ describe('PluginLoaderService — a plugin loaded from the legacy plugins direct
     } as unknown as ConfigService;
     storage = new PluginStorageService(config);
     loader = makeLoader();
-    loader.onModuleInit();
+    await loader.onModuleInit();
   });
 
   afterEach(() => {
@@ -101,8 +101,23 @@ describe('PluginLoaderService — a plugin loaded from the legacy plugins direct
     // The real proof: a fresh loader over the same directories must find nothing to load. Deleting
     // the wrong tree left the package in place and the plugin reappeared, having reported success.
     const next = makeLoader();
-    next.onModuleInit();
+    await next.onModuleInit();
     expect(next.getPlugin(manifest.id)).toBeUndefined();
+  });
+
+  it('uninstalls a legacy package that failed to load, so it does not load once the fault is fixed', async () => {
+    // A package the boot scan could not load has no runtime record, so no recorded directory; the
+    // loader must hand the uninstaller the legacy root or only the configured tree is cleaned.
+    const broken = path.join(legacyDir, 'broken-plg');
+    fs.mkdirSync(broken, { recursive: true });
+    fs.writeFileSync(path.join(broken, 'manifest.json'), '{ not json');
+    const fresh = makeLoader();
+    await fresh.onModuleInit();
+    expect(fresh.getPlugin('broken-plg')).toBeUndefined();
+
+    await fresh.uninstallPlugin('broken-plg');
+
+    expect(fs.existsSync(broken)).toBe(false);
   });
 
   it('resolves its package directory to the legacy tree', () => {
@@ -111,7 +126,7 @@ describe('PluginLoaderService — a plugin loaded from the legacy plugins direct
 
   // The counterpart: nothing above may change where an ordinary plugin resolves to, and an id that
   // is not loaded still falls back to the configured directory, which is what a fresh install wants.
-  it('leaves a plugin in the configured directory, and an unknown id, resolving as before', () => {
+  it('leaves a plugin in the configured directory, and an unknown id, resolving as before', async () => {
     const other: PluginManifest = { ...manifest, id: 'configured-plg' };
     const pkg = path.join(configuredDir, other.id);
     fs.mkdirSync(pkg, { recursive: true });
@@ -119,7 +134,7 @@ describe('PluginLoaderService — a plugin loaded from the legacy plugins direct
     fs.writeFileSync(path.join(pkg, 'index.js'), 'module.exports = class {};');
 
     const fresh = makeLoader();
-    fresh.onModuleInit();
+    await fresh.onModuleInit();
 
     expect(fresh.getPluginPackageDir(other.id)).toBe(path.resolve(configuredDir, other.id));
     expect(fresh.getPluginPackageDir('never-installed')).toBe(path.join(configuredDir, 'never-installed'));

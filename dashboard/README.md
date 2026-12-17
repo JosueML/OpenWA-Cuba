@@ -32,8 +32,8 @@ Modern web dashboard for managing OpenWA WhatsApp API Gateway sessions, webhooks
 
 ### Prerequisites
 
-- Node.js 20+
-- npm or yarn
+- Node.js 22.22.2+ or 24.15+ (jsdom, used by the unit tests, requires it)
+- npm (the lockfile and the `overrides` security pins are npm-specific)
 
 ### Development
 
@@ -90,9 +90,16 @@ For a **split-origin** deployment (dashboard hosted separately from the API), se
 
 ```bash
 VITE_API_URL=http://localhost:2785
-# real-time events (WebSocket) origin; defaults to the page origin
+# real-time events (WebSocket) origin; defaults to VITE_API_URL, else the page origin
 VITE_WS_URL=http://localhost:2785
 ```
+
+Sign-in trades the API key for an `HttpOnly; SameSite=Strict` session cookie that the API sets on its
+own host, and every request and the WebSocket handshake ride on that cookie. Serve the dashboard from the
+same site as the API (same registrable domain; another subdomain or port is fine), since the browser
+does not keep that cookie across sites, and list its origin explicitly in the API's `CORS_ORIGINS`
+(`*` never admits cookie requests); see
+[docs/17](../docs/17-dashboard-design.md#178-build--deployment) for what the API checks.
 
 ## 📄 License
 

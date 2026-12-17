@@ -9,8 +9,10 @@ import {
   pluginsApi,
   pluginInstancesApi,
   statsApi,
-  type Webhook,
-  type WebhookFilters,
+  type ApiKeyCapability,
+  type CreateWebhookRequest,
+  type UpdateWebhookRequest,
+  type MessageTemplate,
   type TemplatePayload,
   type StatsPeriod,
   type CreateInstanceInput,
@@ -39,19 +41,35 @@ export const queryKeys = {
 
 // ── Session Queries ───────────────────────────────────────────────────
 
-export function useSessionsQuery() {
+// `refetchInterval` is for a page that shows live session state with no socket of its own; the pages that read the list
+// only to pick a session leave it out. A stale query refetches only on mount, focus or an invalidation. The poll stops
+// while its last read was refused (403): a route that refuses the key (one restricted to selected chats is refused
+// both reads) would otherwise be refused, and audited as a failed authentication, every interval. A read that
+// succeeds again, on focus or mount, starts it again. Any other failure (a proxy 502 while the gateway restarts, a
+// timeout) keeps the poll going, so the page does not stay stale with no error shown.
+const pollWhileReadable = (interval?: number) =>
+  interval === undefined
+    ? undefined
+    : (query: { state: { error: (Error & { status?: number }) | null } }) =>
+        query.state.error?.status === 403 ? false : interval;
+
+// `enabled` is false for a page that reads the list only for a picker, when the key is blocked from sessions:read.
+export function useSessionsQuery(refetchInterval?: number, enabled = true) {
   return useQuery({
     queryKey: queryKeys.sessions,
     queryFn: sessionApi.list,
     staleTime: 30_000,
+    refetchInterval: pollWhileReadable(refetchInterval),
+    enabled,
   });
 }
 
-export function useSessionStatsQuery() {
+export function useSessionStatsQuery(refetchInterval?: number) {
   return useQuery({
     queryKey: queryKeys.sessionStats,
     queryFn: sessionApi.getStats,
     staleTime: 30_000,
+    refetchInterval: pollWhileReadable(refetchInterval),
   });
 }
 
@@ -67,7 +85,7 @@ export function useSessionGroupsQuery(sessionId: string, enabled: boolean) {
 export function useSessionChatsQuery(sessionId: string, enabled: boolean) {
   return useQuery({
     queryKey: queryKeys.sessionChats(sessionId),
-    queryFn: () => sessionApi.getChats(sessionId),
+    queryFn: ({ signal }) => sessionApi.getChats(sessionId, signal),
     enabled: enabled && !!sessionId,
     staleTime: 60_000,
   });
@@ -77,7 +95,8 @@ export function useStopSessionMutation() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => sessionApi.stop(id),
-    onSuccess: () => {
+    // A failed stop can still have changed the session, so the list is re-read either way.
+    onSettled: () => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.sessions });
     },
   });
@@ -85,11 +104,12 @@ export function useStopSessionMutation() {
 
 // ── Webhook Queries ───────────────────────────────────────────────────
 
-export function useWebhooksQuery() {
+export function useWebhooksQuery(enabled = true) {
   return useQuery({
     queryKey: queryKeys.webhooks,
     queryFn: webhookApi.listAll,
     staleTime: 30_000,
+    enabled,
     // Normalize `events` to an array at the data boundary so every consumer (list render + edit
     // modal) can trust the declared string[] shape. A malformed payload then renders as no tags
     // instead of taking down the whole SPA via events.map() in the ErrorBoundary.
@@ -100,8 +120,8 @@ export function useWebhooksQuery() {
 export function useCreateWebhookMutation() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (params: { sessionId: string; url: string; events: string[]; filters?: WebhookFilters | null }) =>
-      webhookApi.create(params.sessionId, { url: params.url, events: params.events, filters: params.filters }),
+    mutationFn: ({ sessionId, ...body }: CreateWebhookRequest & { sessionId: string }) =>
+      webhookApi.create(sessionId, body),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.webhooks });
     },
@@ -111,7 +131,7 @@ export function useCreateWebhookMutation() {
 export function useUpdateWebhookMutation() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (params: { sessionId: string; id: string; data: Partial<Webhook> }) =>
+    mutationFn: (params: { sessionId: string; id: string; data: UpdateWebhookRequest }) =>
       webhookApi.update(params.sessionId, params.id, params.data),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.webhooks });
@@ -156,7 +176,12 @@ export function useUpdateTemplateMutation() {
   return useMutation({
     mutationFn: (params: { sessionId: string; id: string; data: Partial<TemplatePayload> }) =>
       templateApi.update(params.sessionId, params.id, params.data),
-    onSuccess: (_template, params) => {
+    onSuccess: (saved, params) => {
+      // Swap the saved row into the list before the refetch lands (or fails), so reopening it in the meantime
+      // loads the stored values rather than the pre-save ones that a second save would write back.
+      queryClient.setQueryData<MessageTemplate[]>(queryKeys.templates(params.sessionId), rows =>
+        rows?.map(row => (row.id === params.id ? saved : row)),
+      );
       void queryClient.invalidateQueries({ queryKey: queryKeys.templates(params.sessionId) });
     },
   });
@@ -190,8 +215,34 @@ export function useCreateApiKeyMutation() {
       role: string;
       allowedIps?: string[];
       allowedSessions?: string[];
+      allowedChats?: string[];
+      deniedPermissions?: ApiKeyCapability[];
       expiresAt?: string;
     }) => apiKeyApi.create(data),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.apiKeys });
+    },
+  });
+}
+
+export function useUpdateApiKeyMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      id,
+      data,
+    }: {
+      id: string;
+      data: {
+        name?: string;
+        role?: string;
+        allowedIps?: string[];
+        allowedSessions?: string[];
+        allowedChats?: string[];
+        deniedPermissions?: ApiKeyCapability[];
+        expiresAt?: string | null;
+      };
+    }) => apiKeyApi.update(id, data),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.apiKeys });
     },
@@ -330,12 +381,13 @@ export function useCurrentEngineQuery() {
 // ── Stats Queries ─────────────────────────────────────────────────────
 // /stats/* is ADMIN-only; a non-admin key gets 403 → don't retry, let the UI fall back gracefully.
 
-export function useStatsOverviewQuery() {
+export function useStatsOverviewQuery(enabled = true) {
   return useQuery({
     queryKey: queryKeys.statsOverview,
     queryFn: statsApi.getOverview,
     staleTime: 30_000,
     retry: false,
+    enabled,
   });
 }
 

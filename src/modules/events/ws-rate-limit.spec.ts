@@ -29,11 +29,20 @@ describe('readWsRateLimitConfig', () => {
     });
   });
 
-  it('falls back to the default for blank, non-numeric, or non-positive values', () => {
-    const bogus = ['', '   ', 'abc', '0', '-3', '1.5x'];
+  it('falls back to the default for blank, non-numeric, fractional, non-decimal, unsafe, or non-positive values', () => {
+    const bogus = ['', '   ', 'abc', '0', '-3', '1.5x', '2.9', '1e3', '0x10', '9007199254740992'];
     for (const raw of bogus) {
-      const cfg = readWsRateLimitConfig({ WS_RATE_LIMIT_FRAME_PER_SECOND: raw, WS_MAX_SOCKETS_PER_KEY: raw });
+      const cfg = readWsRateLimitConfig({
+        WS_RATE_LIMIT_FRAME_PER_SECOND: raw,
+        WS_RATE_LIMIT_FRAME_BURST: raw,
+        WS_RATE_LIMIT_HANDSHAKE_MAX: raw,
+        WS_RATE_LIMIT_HANDSHAKE_WINDOW_MS: raw,
+        WS_MAX_SOCKETS_PER_KEY: raw,
+      });
       expect(cfg.framePerSecond).toBe(60);
+      expect(cfg.frameBurst).toBe(120);
+      expect(cfg.handshakeMax).toBe(10);
+      expect(cfg.handshakeWindowMs).toBe(60_000);
       expect(cfg.maxSocketsPerKey).toBe(16);
     }
   });
@@ -165,5 +174,46 @@ describe('SlidingWindowLimiter.refund', () => {
     limiter.refund('never-seen');
     limiter.refund('never-seen');
     expect(limiter.allow('never-seen')).toBe(true);
+  });
+
+  it.each([false, true])('keeps newer failures charged after an old success is refunded (pruned: %s)', pruned => {
+    let now = 0;
+    const limiter = new SlidingWindowLimiter(2, 1000, () => now);
+    const success = {};
+    expect(limiter.allow('ip', success)).toBe(true);
+    now = pruned ? 1001 : 500;
+    expect(limiter.allow('ip', {})).toBe(true);
+    limiter.refund('ip', success);
+    now = pruned ? 1002 : 1001;
+    expect(limiter.allow('ip')).toBe(true);
+    expect(limiter.allow('ip')).toBe(false);
+  });
+
+  it('distinguishes reservations from the same clock tick and refunds each only once', () => {
+    const limiter = new SlidingWindowLimiter(2, 1000, () => 0);
+    const first = {};
+    const second = {};
+    expect(limiter.allow('ip', first)).toBe(true);
+    expect(limiter.allow('ip', second)).toBe(true);
+    limiter.refund('ip', first);
+    limiter.refund('ip', first);
+    expect(limiter.allow('ip')).toBe(true);
+    expect(limiter.allow('ip')).toBe(false);
+    limiter.refund('ip', second);
+    expect(limiter.allow('ip')).toBe(true);
+  });
+
+  it('does not refund another subject or an admission that was refused', () => {
+    const limiter = new SlidingWindowLimiter(1, 1000, () => 0);
+    const admitted = {};
+    const other = {};
+    const denied = {};
+    expect(limiter.allow('a', admitted)).toBe(true);
+    expect(limiter.allow('b', other)).toBe(true);
+    expect(limiter.allow('a', denied)).toBe(false);
+    limiter.refund('a', other);
+    limiter.refund('a', denied);
+    expect(limiter.allow('a')).toBe(false);
+    expect(limiter.allow('b')).toBe(false);
   });
 });

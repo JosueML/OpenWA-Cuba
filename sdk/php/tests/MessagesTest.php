@@ -58,15 +58,42 @@ class MessagesTest extends TestCase
         $backend = (new MockBackend())->on(200, [
             'messages' => [['id' => 'm1', 'body' => 'hi', 'chatId' => 'a@c.us']],
             'total' => 1,
+            'unknownTimestampTotal' => 2,
         ]);
         $client = $backend->makeClient();
-        $page = $client->messages->list('s1', ['limit' => 10]);
+        $page = $client->messages->list('s1', [
+            'limit' => 10, 'since' => 1789855200000.5, 'until' => 1789941600000,
+            'direction' => 'incoming', 'orderBy' => 'timestamp', 'type' => 'image', 'messageId' => 'M1',
+        ]);
         $this->assertArrayHasKey('messages', $page);
         $this->assertIsArray($page['messages']);
         $this->assertSame('m1', $page['messages'][0]['id']);
         $this->assertSame(1, $page['total']);
         $this->assertStringContainsString('/messages', $backend->lastCall()['path']);
         $this->assertStringContainsString('limit=10', $backend->lastCall()['query']);
+        foreach (['since=1789855200000.5', 'until=1789941600000', 'direction=incoming', 'orderBy=timestamp', 'type=image', 'messageId=M1'] as $field) {
+            $this->assertStringContainsString($field, $backend->lastCall()['query']);
+        }
+        $this->assertSame(2, $page['unknownTimestampTotal']);
+    }
+
+    public function testSendAlbumPostsThePhotosAsAJsonList(): void
+    {
+        $backend = (new MockBackend())->on(201, ['albumId' => 'A1', 'messages' => []]);
+        // A filtered array keeps its original keys, which would reach the gateway as a JSON object.
+        $items = array_filter([['url' => 'http://one'], null, ['url' => 'http://two', 'caption' => 'two']]);
+
+        $result = $backend->makeClient()->messages->sendAlbum('s', ['chatId' => 'a@c.us', 'items' => $items], 'album-key');
+
+        $this->assertSame('A1', $result['albumId']);
+        $call = $backend->lastCall();
+        $this->assertStringContainsString('/api/sessions/s/messages/send-album', $call['path']);
+        $this->assertStringContainsString('"items":[', $backend->rawBody(0));
+        $this->assertSame(
+            ['chatId' => 'a@c.us', 'items' => [['url' => 'http://one'], ['url' => 'http://two', 'caption' => 'two']]],
+            $call['body'],
+        );
+        $this->assertSame('album-key', $call['headers']['idempotency-key']);
     }
 
     public static function mediaSegments(): array
@@ -96,17 +123,20 @@ class MessagesTest extends TestCase
         $backend = new MockBackend();
         $backend->on(201, ['messageId' => 'm', 'timestamp' => 1]);
         $backend->on(201, ['messageId' => 'm', 'timestamp' => 1]);
+        $backend->on(201, ['messageId' => 'm', 'timestamp' => 1]);
         $backend->on(200, ['success' => true]);
         $backend->on(200, ['success' => true]);
         $client = $backend->makeClient();
         $client->messages->reply('s', ['chatId' => 'a@c.us', 'quotedMessageId' => 'q', 'text' => 'r']);
         $this->assertStringContainsString('/messages/reply', $backend->calls()[0]['url']);
+        $client->messages->clickButton('s', ['chatId' => 'a@c.us', 'messageId' => 'p', 'buttonId' => 'yes', 'text' => 'Sim']);
+        $this->assertStringContainsString('/messages/click-button', $backend->calls()[1]['url']);
         $client->messages->forward('s', ['fromChatId' => 'a@c.us', 'toChatId' => 'b@c.us', 'messageId' => 'm']);
-        $this->assertStringContainsString('/messages/forward', $backend->calls()[1]['url']);
+        $this->assertStringContainsString('/messages/forward', $backend->calls()[2]['url']);
         $client->messages->react('s', ['chatId' => 'a@c.us', 'messageId' => 'm', 'emoji' => '👍']);
-        $this->assertStringContainsString('/messages/react', $backend->calls()[2]['url']);
+        $this->assertStringContainsString('/messages/react', $backend->calls()[3]['url']);
         $client->messages->delete('s', ['chatId' => 'a@c.us', 'messageId' => 'm']);
-        $this->assertStringContainsString('/messages/delete', $backend->calls()[3]['url']);
+        $this->assertStringContainsString('/messages/delete', $backend->calls()[4]['url']);
     }
 
     /**
@@ -178,12 +208,15 @@ class MessagesTest extends TestCase
         $backend = new MockBackend();
         $backend->on(200, []);
         $backend->on(200, []);
+        $backend->on(200, ['delivery' => [], 'read' => [], 'played' => []]);
         $client = $backend->makeClient();
         $client->messages->history('s', 'a@c.us', ['limit' => 5]);
         $this->assertStringContainsString('/messages/a@c.us/history', $backend->calls()[0]['url']);
         $this->assertStringContainsString('limit=5', $backend->calls()[0]['url']);
         $client->messages->reactions('s', 'a@c.us', 'm1');
         $this->assertStringContainsString('/messages/a@c.us/m1/reactions', $backend->calls()[1]['url']);
+        $client->messages->receipts('s', 'a@c.us', 'm1');
+        $this->assertStringContainsString('/messages/a@c.us/m1/receipts', $backend->calls()[2]['url']);
     }
 
     public function testSendBulkBatchStatusCancelBatch(): void

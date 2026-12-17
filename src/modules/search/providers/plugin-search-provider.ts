@@ -1,5 +1,10 @@
-import { BadGatewayException, ServiceUnavailableException } from '@nestjs/common';
-import type { SearchProvider, SearchQuery, SearchResults, SearchHealth } from '../search.types';
+import { BadGatewayException, ForbiddenException, ServiceUnavailableException } from '@nestjs/common';
+import { SEARCH_DEFAULT_LIMIT } from '../search.constants';
+import type { SearchProvider, SearchQuery, SearchResults, SearchHealth, SearchHit } from '../search.types';
+
+/** Upper bound on raw plugin hits inspected when re-filtering a session-scoped search response. */
+const SCOPED_HITS_SCAN_MIN = 1000;
+const SCOPED_HITS_SCAN_FACTOR = 10;
 
 /**
  * The host-side transport a PluginSearchProvider uses to reach its worker: dispatch a search query and
@@ -35,7 +40,7 @@ const SEARCH_HIT_STRING_FIELDS = [
  * dashboard renders. Rules mirror the declared SearchResults contract; extra fields are tolerated so an
  * additive legit provider is never broken.
  */
-export function validatePluginSearchResults(results: unknown): string | null {
+export function validatePluginSearchResults(results: unknown, maxHits?: number): string | null {
   if (!results || typeof results !== 'object' || Array.isArray(results)) return 'results must be an object';
   const r = results as Record<string, unknown>;
   if (!Array.isArray(r.hits)) return 'results.hits must be an array';
@@ -46,7 +51,10 @@ export function validatePluginSearchResults(results: unknown): string | null {
     return 'results.tookMs must be a finite number >= 0';
   }
   if (typeof r.provider !== 'string' || r.provider.length === 0) return 'results.provider must be a non-empty string';
-  for (const [index, hit] of (r.hits as unknown[]).entries()) {
+  const hits = r.hits as unknown[];
+  const checkCount = maxHits === undefined ? hits.length : Math.min(hits.length, Math.max(0, maxHits));
+  for (let index = 0; index < checkCount; index++) {
+    const hit = hits[index];
     if (!hit || typeof hit !== 'object' || Array.isArray(hit)) return `results.hits[${index}] must be an object`;
     const h = hit as Record<string, unknown>;
     for (const field of SEARCH_HIT_STRING_FIELDS) {
@@ -60,6 +68,24 @@ export function validatePluginSearchResults(results: unknown): string | null {
     }
   }
   return null;
+}
+
+/** Copy only documented SearchHit fields so arbitrary untrusted properties never reach HTTP/MCP JSON serialization. */
+function pickSearchHit(hit: SearchHit): SearchHit {
+  const clean: SearchHit = {
+    messageId: hit.messageId,
+    waMessageId: hit.waMessageId,
+    sessionId: hit.sessionId,
+    chatId: hit.chatId,
+    body: hit.body,
+    snippet: hit.snippet,
+    timestamp: Math.trunc(hit.timestamp),
+    type: hit.type,
+    direction: hit.direction,
+    from: hit.from,
+  };
+  if (hit.score !== undefined) clean.score = hit.score;
+  return clean;
 }
 
 /**
@@ -81,30 +107,61 @@ export class PluginSearchProvider implements SearchProvider {
   }
 
   async search(query: SearchQuery): Promise<SearchResults> {
-    const reply = await this.transport.dispatchSearch({ query, timeoutMs: this.timeoutMs });
+    if (query.chatIds !== undefined) {
+      if (query.chatIds.length === 0) return { hits: [], total: 0, tookMs: 0, provider: this.id };
+      // Filtering an already paginated plugin response cannot enforce scoped offsets or counts.
+      throw new ForbiddenException('Chat-restricted search requires the built-in search provider');
+    }
+    // The expanded id lists are the built-in provider's business; a plugin keeps the query shape it was
+    // written against (`chatId` and `from` as the caller sent them).
+    const pluginQuery: SearchQuery = { ...query };
+    delete pluginQuery.chatIdAliases;
+    delete pluginQuery.fromAliases;
+    const reply = await this.transport.dispatchSearch({ query: pluginQuery, timeoutMs: this.timeoutMs });
     if (!reply.ok) throw new ServiceUnavailableException(reply.error);
+    // A plugin can answer with more hits than were asked for; cap raw hits before validation and mapping.
+    const limit = Math.max(0, query.limit ?? SEARCH_DEFAULT_LIMIT);
+    const sessionFilter = query.sessionIds?.length ? new Set(query.sessionIds) : null;
+    const maxHits = sessionFilter ? Math.max(limit * SCOPED_HITS_SCAN_FACTOR, SCOPED_HITS_SCAN_MIN) : limit;
     // The result shape is untrusted wire data: reject an invalid payload with an honest 502 (bad
-    // upstream) instead of fabricating a 200 — or crashing the re-filter below into a 500.
-    const invalid = validatePluginSearchResults(reply.results);
+    // upstream) instead of fabricating a 200 or crashing the re-filter below into a 500.
+    const invalid = validatePluginSearchResults(reply.results, maxHits);
     if (invalid) throw new BadGatewayException(`Search provider ${this.id} returned invalid results: ${invalid}`);
-    // Defense-in-depth: the plugin is expected to honor sessionIds, but re-filter host-side so a plugin
-    // bug or leak can never surface a hit outside the caller's allowed session scope — mirroring the
-    // SQL-enforced scoping the built-in provider gets for free. The guard mirrors the built-in
-    // provider's applyFilters condition (`sessionIds && sessionIds.length`) so the two providers never
-    // diverge for the same query (an empty array is a no-op on both paths). When no filtering is
-    // needed, return the results untouched. Preserve the plugin's total when no hits were out of scope
-    // (the normal, well-behaved case) so pagination ("Load More" = hits.length < total) still works;
-    // fall back to the filtered page count only when a leak was actually stripped (the plugin's claimed
-    // total is then also suspect). tookMs/provider are passthrough metadata unrelated to scope.
-    if (!query.sessionIds || !query.sessionIds.length) return reply.results;
-    const allowed = new Set(query.sessionIds);
-    const scoped = reply.results.hits.filter(h => allowed.has(h.sessionId));
-    const leaked = reply.results.hits.length - scoped.length;
+    // The Go and Java SDKs decode tookMs, total and a hit's timestamp into integer fields, as the
+    // built-in provider only ever returns whole numbers there, so one fractional value from a plugin
+    // would fail the whole call client-side. The validator accepts any finite number: round here.
+    // Whitelist only documented SearchResults and SearchHit fields so extra untrusted properties
+    // cannot survive into Express res.json or MCP JSON.stringify.
+    const total = Math.trunc(reply.results.total);
+    const tookMs = Math.round(reply.results.tookMs);
+    const provider = reply.results.provider;
+    const boundedHits = reply.results.hits.slice(0, maxHits);
+    if (!sessionFilter) {
+      return {
+        hits: boundedHits.map(pickSearchHit),
+        total,
+        tookMs,
+        provider,
+      };
+    }
+    // Keep the existing session defense: plugins must apply sessionIds before paging and counting.
+    // Preserve total for compliant pages; discard it when an out-of-scope hit is returned.
+    const scoped: SearchHit[] = [];
+    let inScopeCount = 0;
+    let leaked = 0;
+    for (const hit of boundedHits) {
+      if (sessionFilter.has(hit.sessionId)) {
+        inScopeCount++;
+        if (scoped.length < limit) scoped.push(pickSearchHit(hit));
+      } else {
+        leaked++;
+      }
+    }
     return {
       hits: scoped,
-      total: leaked > 0 ? scoped.length : reply.results.total,
-      tookMs: reply.results.tookMs,
-      provider: reply.results.provider,
+      total: leaked > 0 ? inScopeCount : total,
+      tookMs,
+      provider,
     };
   }
 

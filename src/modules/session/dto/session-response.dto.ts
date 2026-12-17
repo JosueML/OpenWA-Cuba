@@ -4,15 +4,17 @@ import { SessionStatus } from '../entities/session.entity';
 
 export class AccountRestrictionDto {
   @ApiProperty({
-    enum: ['reachout_timelock', 'tos_block', 'proxy_block'],
+    enum: ['reachout_timelock', 'tos_block', 'proxy_block', 'passkey_required'],
     description:
       'What WhatsApp is restricting. `reachout_timelock` leaves the session connected and existing ' +
       'chats working, blocking only the start of new conversations. `tos_block` and `proxy_block` ' +
       'are connection-level refusals — the session cannot stay linked while one is in force, so ' +
-      'seeing either alongside a `ready` status is not possible.',
+      'seeing either alongside a `ready` status is not possible. `passkey_required` means WhatsApp ' +
+      'asked for a passkey to finish linking a device, which the Baileys engine cannot answer; the ' +
+      'session stays at its QR and the kind is dropped once a link completes.',
     example: 'reachout_timelock',
   })
-  kind!: 'reachout_timelock' | 'tos_block' | 'proxy_block';
+  kind!: 'reachout_timelock' | 'tos_block' | 'proxy_block' | 'passkey_required';
 
   @ApiProperty({
     description:
@@ -65,8 +67,12 @@ export class SessionResponseDto {
   @ApiPropertyOptional({
     type: String,
     description:
-      'Human-readable reason carried while the status is FAILED (a terminal engine failure) or ' +
-      'ACTION_REQUIRED (the engine is running but something needs a human). Cleared on any other status.',
+      'Human-readable reason carried while the status is FAILED (a terminal engine failure), ' +
+      'ACTION_REQUIRED (the engine is running but something needs a human), or INITIALIZING from the ' +
+      'fifth consecutive reconnect attempt of a session whose engine retries a dropped connection on its own, ' +
+      'until the session is ready or a QR arrives. A QR window that runs out unscanned is not an attempt. ' +
+      'INITIALIZING also carries it while a reconnect waits to retry after the engine failed to relaunch. ' +
+      'Held in memory by the process running the session. Cleared on any other status.',
     example: 'Failed to launch the browser process: spawn /usr/bin/chromium ENOENT',
     nullable: true,
   })
@@ -77,19 +83,28 @@ export class SessionResponseDto {
     description:
       "A restriction WhatsApp itself has placed on this session's account, or null when there is " +
       'none. Distinct from `lastError`, which describes a fault on our side of the link. Derived ' +
-      'from live engine state, so it is never persisted: it is re-established on the next connect.',
+      "from live engine state and held in the gateway's memory, never persisted: a restart drops it " +
+      'and the engine reports it again on the next connect when it still applies. A stop, start or ' +
+      'logout does not drop it; a lift the engine reports, a link that reaches `ready` (for the types ' +
+      'a linked session cannot carry), the passing of its `expiresAt` or deleting the session does.',
     nullable: true,
   })
   restriction?: AccountRestrictionDto | null;
 
   @ApiProperty({
     description:
-      'Whether the gateway currently holds a live engine for this session. This is the precondition ' +
-      'the lifecycle routes actually enforce, and `status` alone does not imply it: a `disconnected` ' +
-      'session keeps its engine for the duration of an automatic reconnect backoff, while a session ' +
-      'stopped through `POST /sessions/:sessionId/stop` carries the same status with no engine. When `true`, ' +
-      '`stop`, `logout` and `force-kill` can act and `start` answers 400; when `false`, the reverse. ' +
-      'Derived per request from live process state, so it is never persisted and never historical.',
+      'Whether the gateway currently holds a live engine for this session: an engine in the answering ' +
+      'process or, in a multi-node deployment, a live claim by the node running the session. `status` ' +
+      'alone does not imply it: a `disconnected` session keeps its engine for the duration of an automatic ' +
+      'reconnect backoff, while a session stopped through `POST /sessions/:sessionId/stop` carries the same ' +
+      'status with no engine. On the node running the session, `true` means `stop`, `logout` and ' +
+      '`force-kill` can act and `start` answers 400; `false` means `start` can act and `logout` and `force-kill` ' +
+      'answer 400, while `stop` still answers 200 and records the stop, so the session stays down across a ' +
+      'restart until the next start. For a session another node ' +
+      'runs, request routing (NODE_URL set on every node) forwards the lifecycle routes to that node, where ' +
+      'they act; without routing, only that node can act on it, and any other node answers 409 to `start` ' +
+      'and `stop` and 400 to `logout` and `force-kill`. Derived per request from live state, so it is never ' +
+      'persisted and never historical.',
     example: true,
   })
   engineLoaded!: boolean;
@@ -99,7 +114,7 @@ export class SessionResponseDto {
    * engine config fields (`config`, `proxyUrl`, `proxyType`) that must not
    * appear in any API response.
    *
-   * `engineLoaded` is not on the entity — it is live process state owned by the session service, so
+   * `engineLoaded` is not on the entity — it is live state owned by the session service, so
    * every caller must pass it in rather than letting it default. A required parameter is deliberate:
    * a default of `false` would silently tell clients "no engine" for whole surfaces (the MCP tools,
    * any future caller) and the dashboard would then offer Start to a running session.

@@ -1,137 +1,74 @@
-import { useState, useEffect, useCallback, useRef, useMemo, useLayoutEffect } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Trans, useTranslation } from 'react-i18next';
-import { nextReconnectState } from '../utils/reconnectState';
-import { applyIncomingToChatList } from '../utils/chatList';
-import { filterChats, filterChannels, groupStatusesByContact } from '../utils/chatFilters';
-import { ArrowLeft, Loader2, Megaphone, CircleDashed, AlertCircle, MessageSquare } from 'lucide-react';
-import { useProfilePicture } from '../hooks/useProfilePicture';
-import { useProfilePictures } from '../hooks/useProfilePictures';
-import { useResolvedPhone } from '../hooks/useResolvedPhone';
-import { formatPhoneForDisplay } from '../utils/formatPhone';
-import {
-  sessionApi,
-  messageApi,
-  asMessageType,
-  type Session,
-  type Chat,
-  type ChatKind,
-  type Channel,
-  type SearchHit,
-  type ContactStatusGroup,
-} from '../services/api';
-import {
-  applyMessageEdit,
-  mergeDeliveryStatus,
-  mergeReactionSnapshot,
-  findRevokedIndex,
-  getMediaSrc,
-  type ChatMessageView,
-  type MessageMedia,
-} from '../utils/chatMessages';
-import { useWebSocket } from '../hooks/useWebSocket';
+import { useState, useCallback, useRef, useMemo, useLayoutEffect } from 'react';
+import { useTranslation } from 'react-i18next';
+import { MessageSquare, Copy } from 'lucide-react';
+import { applyChatListFilter, filterChats, type ChatListFilter } from '../utils/chatFilters';
+import type { Chat, Channel } from '../services/api';
+import { isRenderableMessage, type ChatMessageView } from '../utils/chatMessages';
+import { copyToClipboard } from '../utils/clipboard';
 import { useDocumentTitle } from '../hooks/useDocumentTitle';
-import { useToast } from '../hooks/useToast';
-import { PageHeader } from '../components/PageHeader';
-import { GlobalSearch } from '../components/GlobalSearch';
-import { useChatMessages, useChatMessagesActions, messagesQueryKey } from '../hooks/useChatMessages';
-import { useChannelMessages } from '../hooks/useChannelMessages';
-import { useContactStatuses } from '../hooks/useContactStatuses';
+import { useToastActions } from '../hooks/useToast';
+import { useDeniedPermissions, useRole } from '../hooks/useRole';
+import { useChatMessages, loadMoreOfThread, refreshFailed } from '../hooks/useChatMessages';
 import { useChatScrollPosition } from '../hooks/useChatScrollPosition';
-import { useCurrentEngineQuery } from '../hooks/queries';
-import { createTrailingCoalescer } from '../utils/trailingCoalescer';
-import MessageBody from '../components/chats/MessageBody';
-import MediaLightbox, { type LightboxItem } from '../components/chats/MediaLightbox';
-import KindIcon from '../components/chats/KindIcon';
+import { useChatsSessionList, readKey } from '../hooks/useChatsSessionList';
+import { useChatsTabData } from '../hooks/useChatsTabData';
+import { useChatMarkRead } from '../hooks/useChatMarkRead';
+import { useChatDraftsAndMedia } from '../hooks/useChatDraftsAndMedia';
+import { useChatsRealtimeSync } from '../hooks/useChatsRealtimeSync';
+import { useChatMessageActions } from '../hooks/useChatMessageActions';
+import { useChatSearchJump } from '../hooks/useChatSearchJump';
+import { useChatRowActions } from '../hooks/useChatRowActions';
+import { useChatRoomFocus } from '../hooks/useChatRoomFocus';
+import { GlobalSearch } from '../components/GlobalSearch';
 import ChatSidebar from '../components/chats/ChatSidebar';
+import NewChatPanel from '../components/chats/NewChatPanel';
 import ChatThread from '../components/chats/ChatThread';
-import ChatComposer, { type StagedAttachment } from '../components/chats/ChatComposer';
-import StatusMedia from '../components/chats/StatusMedia';
-import StatusComposeModal from '../components/chats/StatusComposeModal';
+import ChatComposer from '../components/chats/ChatComposer';
+import { ChatRoomHeader } from '../components/chats/ChatRoomHeader';
+import { ContactInfoPanel } from '../components/chats/ContactInfoPanel';
+import { ChannelRoomPane, StatusRoomPane } from '../components/chats/ChannelAndStatusPanes';
+import { ChatsStatusGate } from '../components/chats/ChatsStatusGate';
+import { ChatModals } from '../components/chats/ChatModals';
 import './Chats.css';
 
-// Quiet window for coalescing mark-as-read RPCs (see markReadCoalescer below).
-const MARK_READ_DEBOUNCE_MS = 750;
-
-// mergeDeliveryStatus (forward-only delivery-tick merge) is shared with mergeOrAppend in utils/chatMessages
-// so the WS append path and the ack path apply the exact same rule.
-
-interface IncomingWsMessage {
-  id: string;
-  chatId: string;
-  from: string;
-  to: string;
-  body: string;
-  type: string;
-  timestamp: number;
-  fromMe?: boolean;
-  media?: MessageMedia;
-  quotedMessage?: { id: string; body: string };
-  // The backend emits `call` as a top-level field on the live `message.received` event (it's only
-  // folded into `metadata` on the persisted/history path), so declare it here to carry it through.
-  call?: { video: boolean; missed: boolean };
-  metadata?: ChatMessageView['metadata'];
-  kind?: ChatKind;
-  /** Group poster: `from` is the group JID, so `contact`/`author` identify who actually sent it. */
-  contact?: { id?: string; name?: string; pushName?: string };
-  author?: string;
-}
-
-// WhatsApp's text-status font slots — the current wire enum is {0,1,2,6,7,8,9,10} (6 is the bold
-// system face); 3–5 are legacy slots older clients still emit. Approximated with generic
-// families/weights since the actual faces are proprietary; slot 0 and unknown slots keep the UI
-// default.
-const STATUS_FONT: Record<number, { family?: string; weight?: number }> = {
-  1: { family: 'serif' },
-  2: { family: 'cursive' },
-  3: { family: 'fantasy' }, // legacy
-  4: { family: 'serif' }, // legacy
-  5: { family: 'ui-rounded, system-ui, sans-serif' }, // legacy
-  6: { weight: 700 },
-  7: { family: 'cursive' },
-  8: { family: 'serif' },
-  9: { family: 'sans-serif', weight: 800 },
-  10: { family: 'monospace', weight: 700 },
-};
-
-/** Inline style for a status item's font slot; {} when unstyled/unknown. */
-const statusFontStyle = (font?: number): { fontFamily?: string; fontWeight?: number } => {
-  if (font === undefined) return {};
-  const slot = STATUS_FONT[font];
-  if (!slot) return {};
-  return {
-    ...(slot.family ? { fontFamily: slot.family } : {}),
-    ...(slot.weight ? { fontWeight: slot.weight } : {}),
-  };
-};
+// Shared empty thread list so memoized ChatThread keeps a stable messages prop during loading/error states.
+const EMPTY_MESSAGES: ChatMessageView[] = [];
 
 export function Chats() {
   const { t } = useTranslation();
   useDocumentTitle(t('nav.chats'));
-  const { error: showErrorToast, warning: showWarningToast } = useToast();
+  const { error: showErrorToast, success: showSuccessToast } = useToastActions();
+  const { canWrite, engineType } = useRole();
+  const deniedPermissions = useDeniedPermissions();
+  const canMarkRead = canWrite && !deniedPermissions.includes('chats:manage');
+  const canReadContacts = !deniedPermissions.includes('contacts:read');
+  const canReadChannels = !deniedPermissions.includes('channels:read');
+  const canReadStatus = !deniedPermissions.includes('status:read');
+  const canSendStatus = canWrite && !deniedPermissions.includes('status:send');
+  const canSearch = canWrite && !deniedPermissions.includes('search:read');
+  const alertsAvailable = !deniedPermissions.includes('events:read') && !deniedPermissions.includes('messages:read');
 
-  // Sessions list & active session
-  const [sessions, setSessions] = useState<Session[]>([]);
-  const [selectedSessionId, setSelectedSessionId] = useState<string>('');
-  const [loadingSessions, setLoadingSessions] = useState<boolean>(true);
-
-  // Chats list
-  const [chats, setChats] = useState<Chat[]>([]);
-  const [loadingChats, setLoadingChats] = useState<boolean>(false);
+  // Navigation, tabs, sidebar filter, and panel visibility
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [chatFilter, setChatFilter] = useState<ChatListFilter>('all');
+  const [showNewChat, setShowNewChat] = useState<boolean>(false);
+  const [roomSearchOpen, setRoomSearchOpen] = useState(false);
+  const [showArchived, setShowArchived] = useState<boolean>(false);
+  const [composeOpen, setComposeOpen] = useState<boolean>(false);
 
-  // Selected chat & message history
+  // Selected chat, channel, or status group
   const [activeChat, setActiveChat] = useState<Chat | null>(null);
   const [activeChannel, setActiveChannel] = useState<Channel | null>(null);
-  // Only the contact id is state — the open group is derived from groupedStatuses at render, so a
-  // refetch (window focus, post-compose) flows straight into the open viewer instead of leaving it
-  // pinned to the snapshot captured at click time. A group that disappears (all items expired)
-  // simply closes the viewer.
   const [activeStatusContactId, setActiveStatusContactId] = useState<string | null>(null);
-
-  // Chats/Channels/Status tab selection. Switching tabs closes whatever conversation is open so a
-  // press on another tab doesn't leave a Chats-tab room rendered underneath a Channels/Status list.
   const [activeTab, setActiveTab] = useState<'chats' | 'channels' | 'status'>('chats');
+  const canReadContactsRef = useRef(canReadContacts);
+  const canReadStatusRef = useRef(canReadStatus);
+  const activeTabRef = useRef(activeTab);
+  useLayoutEffect(() => {
+    canReadContactsRef.current = canReadContacts;
+    canReadStatusRef.current = canReadStatus;
+    activeTabRef.current = activeTab;
+  }, [canReadContacts, canReadStatus, activeTab]);
   const switchTab = useCallback((tab: 'chats' | 'channels' | 'status') => {
     setActiveTab(tab);
     setActiveChat(null);
@@ -139,903 +76,440 @@ export function Chats() {
     setActiveStatusContactId(null);
   }, []);
 
-  // Channels tab: only whatsapp-web.js implements channel listing/reading — Baileys throws 501 for
-  // both, so the query is gated off entirely (never fired) rather than left to fail per-request.
-  const currentEngine = useCurrentEngineQuery();
-  const channelsSupported = currentEngine.data?.engineType === 'whatsapp-web.js';
-  const channelsQuery = useQuery({
-    queryKey: ['channels', selectedSessionId],
-    queryFn: () => sessionApi.getSubscribedChannels(selectedSessionId!),
-    enabled: Boolean(selectedSessionId) && channelsSupported && activeTab === 'channels',
+  // 1. Sessions list, chats list, and shared refs synced in layout phase
+  const sessionList = useChatsSessionList({ activeChat, setActiveChat, canReadContacts });
+  const { selectedSessionId, setSelectedSessionId, sessions, chats, setChats, loadingChats, chatsFailure } =
+    sessionList;
+
+  // Contact panel state belongs to the open room and clears on room or session switch during render.
+  const [contactInfoFor, setContactInfoFor] = useState<string>('');
+  const openRoomKey = activeChat ? readKey(selectedSessionId, activeChat.id) : '';
+  if (contactInfoFor !== '' && contactInfoFor !== openRoomKey) setContactInfoFor('');
+  const showContactInfo = contactInfoFor !== '' && contactInfoFor === openRoomKey;
+  const contactInfoLabel = activeChat?.isGroup ? t('chats.group.info') : t('chats.contactInfo');
+
+  // Close session-scoped views immediately during render when switching sessions.
+  const [openViewsSession, setOpenViewsSession] = useState<string>(selectedSessionId);
+  if (openViewsSession !== selectedSessionId) {
+    setOpenViewsSession(selectedSessionId);
+    setActiveChat(null);
+    setActiveChannel(null);
+    setActiveStatusContactId(null);
+    setComposeOpen(false);
+    setShowNewChat(false);
+    setRoomSearchOpen(false);
+    setShowArchived(false);
+  }
+
+  // Clear channel, status, search, or contact-backed views immediately during render when their permission is revoked.
+  if (!canReadChannels) {
+    if (activeChannel !== null) setActiveChannel(null);
+    if (activeTab === 'channels') setActiveTab('chats');
+  }
+  if (!canReadStatus) {
+    if (activeStatusContactId !== null) setActiveStatusContactId(null);
+    if (activeTab === 'status' && !canSendStatus) setActiveTab('chats');
+  }
+  if (!canReadContacts && chatFilter === 'unknown') {
+    setChatFilter('all');
+  }
+  if (!canSendStatus && composeOpen) {
+    setComposeOpen(false);
+  }
+  if (!canSearch && roomSearchOpen) {
+    setRoomSearchOpen(false);
+  }
+
+  // Leaving a conversation closes its in-chat search.
+  const roomSearchChatRef = useRef<string | null>(null);
+  if (roomSearchChatRef.current !== (activeChat?.id ?? null)) {
+    roomSearchChatRef.current = activeChat?.id ?? null;
+    if (roomSearchOpen) setRoomSearchOpen(false);
+  }
+
+  // 2. Channels/Status queries, profile pictures, and header phone/name resolution
+  const tabData = useChatsTabData({
+    selectedSessionId,
+    listedSession: sessionList.listedSession,
+    chats,
+    activeTab,
+    activeChat,
+    activeChannel,
+    activeStatusContactId,
+    searchQuery,
+    engineType,
+    deniedPermissions,
   });
-  const channelMessages = useChannelMessages(selectedSessionId, activeChannel?.id ?? null);
+  const { activePhoneText, named, activeChatTitle, activeStatusGroup } = tabData;
+  const activeChatTitleText =
+    activeChat && !named && activePhoneText ? <bdi dir="ltr">{activePhoneText}</bdi> : activeChatTitle;
 
-  // Status tab: both engines expose stored status content, so this query isn't engine-gated (unlike
-  // channelsQuery above) — but it is tab-gated the same way, so selecting a session on another tab
-  // doesn't fire a background /status fetch nobody is looking at.
-  const statusesQuery = useContactStatuses(selectedSessionId, activeTab === 'status');
+  // 3. Message history query
+  const threadQuery = useChatMessages(selectedSessionId, activeChat?.id ?? null, engineType !== 'baileys');
+  const messages = threadQuery.data ?? EMPTY_MESSAGES;
 
-  // A channel feed opens at its newest post, mirroring the chat room's initial scroll. The pane is
-  // also keyed by channel id, so switching channels remounts the feed instead of reusing the DOM
-  // (and its stale scroll offset) of the previous channel.
-  const channelFeedRef = useRef<HTMLDivElement | null>(null);
-  useEffect(() => {
-    const el = channelFeedRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [activeChannel?.id, channelMessages.data]);
+  // 4. Drafts, staged attachments, reply target, and media lightbox (runs before scroll restore)
+  const draftsAndMedia = useChatDraftsAndMedia({ selectedSessionId, activeChat, messages });
 
-  // --- Status compose modal ---
-  // The page owns only the open flag (its trigger sits in the sidebar header below); the form
-  // itself — state, contacts query, submit — is components/chats/StatusComposeModal.
-  const [composeOpen, setComposeOpen] = useState<boolean>(false);
-
-  const {
-    data: messages = [],
-    isLoading: loadingMessages,
-    isError: messagesError,
-  } = useChatMessages(selectedSessionId, activeChat?.id ?? null);
-  const { appendMessage, updateMessage } = useChatMessagesActions();
-  const queryClient = useQueryClient();
-
-  // Lightbox state for media viewer
-  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
-
-  const [replyingTo, setReplyingTo] = useState<ChatMessageView | null>(null);
-  // Draft text lives here (not in ChatComposer) so it survives closing/switching the room.
-  const [messageInput, setMessageInput] = useState<string>('');
-  // The staged attachment lives here for the same reason the draft text does — ChatComposer
-  // unmounts when the room closes, which would silently discard a picked file. Unlike the text
-  // draft it is dropped when a DIFFERENT chat is opened (see the effect below): a file that
-  // follows the user into another conversation can be sent to the wrong recipient.
-  const [attachment, setAttachment] = useState<StagedAttachment | null>(null);
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
-
-  // Revoke the object URL created for an image-attachment preview once it is replaced or cleared.
-  // The cleanup runs with the previous value on every change, so this single effect covers all
-  // paths (new file, remove, send, chat switch) — otherwise each preview leaks a blob held for the
-  // lifetime of the document. It lives here, not in ChatComposer: revoking on the composer's
-  // unmount would hand a reopened room a dead blob URL for an attachment that is still staged.
-  useEffect(() => {
-    if (!previewUrl) return;
-    return () => URL.revokeObjectURL(previewUrl);
-  }, [previewUrl]);
-
-  // Drop a staged attachment when the user moves to a DIFFERENT chat. Closing the room
-  // (`activeChat` → null) deliberately keeps it, so close/reopen is a lossless round trip; only an
-  // actual change of conversation clears. The composer invalidates its in-flight FileReader on the
-  // same transition, so a late read cannot re-stage the file against the new chat.
-  const lastRoomIdRef = useRef<string | null>(null);
-  useEffect(() => {
-    const current = activeChat?.id ?? null;
-    if (current === null) return;
-    const previous = lastRoomIdRef.current;
-    lastRoomIdRef.current = current;
-    if (previous === null || previous === current) return;
-    setAttachment(null);
-    setPreviewUrl(null);
-  }, [activeChat]);
-
-  // Per-chat scroll-position memory + auto-scroll heuristic.
-  // Pass `messages.length > 0` as the loaded signal: it stays stable once the
-  // chat has any message (doesn't toggle per append) and covers both the
-  // first-fetch resolution and a WS-driven first message on a previously-empty
-  // chat. `loadingMessages` alone would miss the latter case.
+  // 5. Per-chat scroll-position memory + auto-scroll heuristic.
+  // MUST be invoked BEFORE useChatSearchJump so search-hit scrolling runs AFTER scroll-position restoration.
+  const hasRenderableMessages = useMemo(() => messages.some(isRenderableMessage), [messages]);
   const {
     containerRef: messagesContainerRef,
     onMessageAppended,
     onMediaLoad,
-  } = useChatScrollPosition(activeChat?.id ?? null, messages.length > 0);
-
-  // Batch profile-picture fetch for the visible chat list — ONE request for the whole sidebar
-  // (per-row queries burst the per-IP throttle into 429s). Sorted-key cached 1h; rows fall back
-  // to the generic icon for ids that resolve null.
-  const chatIds = useMemo(() => chats.map(c => c.id), [chats]);
-  const listPics = useProfilePictures(selectedSessionId || undefined, chatIds);
-
-  // Profile-picture fetch for the active room (cached 1h by useProfilePicture; TanStack Query
-  // dedupes, so other components querying the same key share this slice).
-  const activePp = useProfilePicture(selectedSessionId || undefined, activeChat?.id);
-
-  // Header phone line. Local formatting handles @c.us ids offline; for anything else personal
-  // (notably @lid privacy ids, which are NOT phones and must never be formatted as one) resolve
-  // the real number through the engine — cached a day, and only fired when local formatting failed.
-  const activePhoneDisplay = activeChat ? formatPhoneForDisplay(activeChat.id) : null;
-  const needsPhoneResolution = Boolean(activeChat && activeChat.kind === 'individual' && !activePhoneDisplay);
-  const resolvedPhoneQ = useResolvedPhone(
-    needsPhoneResolution ? selectedSessionId || undefined : undefined,
-    needsPhoneResolution ? activeChat?.id : undefined,
+    measureMedia,
+    onOlderMessagesRequested,
+    showRow,
+  } = useChatScrollPosition(
+    activeChat ? `${selectedSessionId}:${activeChat.id}` : null,
+    hasRenderableMessages,
+    threadQuery.isFetchingNextPage,
   );
-  const activePhoneText =
-    activePhoneDisplay ?? (resolvedPhoneQ.data ? formatPhoneForDisplay(resolvedPhoneQ.data) : null);
 
-  // 1. Fetch available connected sessions on mount
-  useEffect(() => {
-    const loadSessions = async () => {
-      try {
-        setLoadingSessions(true);
-        const list = await sessionApi.list();
-        const readySessions = list.filter(s => s.status === 'ready');
-        setSessions(readySessions);
-        if (readySessions.length > 0) {
-          setSelectedSessionId(readySessions[0].id);
-        }
-      } catch (err) {
-        showErrorToast(t('chats.errors.loadSessions'), err instanceof Error ? err.message : undefined);
-      } finally {
-        setLoadingSessions(false);
-      }
+  const {
+    isRefetchError: threadRefreshError,
+    isFetchNextPageError: olderPageError,
+    refetch: refetchMessages,
+    fetchNextPage,
+  } = threadQuery;
+  const handleLoadOlderMessages = useCallback(() => {
+    const query = {
+      isRefetchError: threadRefreshError,
+      isFetchNextPageError: olderPageError,
+      refetch: refetchMessages,
+      fetchNextPage,
     };
-    void loadSessions();
-  }, [t, showErrorToast]);
+    if (!refreshFailed(query)) onOlderMessagesRequested();
+    void loadMoreOfThread(query);
+  }, [threadRefreshError, olderPageError, refetchMessages, fetchNextPage, onOlderMessagesRequested]);
 
-  // 2. Fetch chats when active session changes
-  const loadChats = useCallback(
-    async (sessionId: string) => {
-      if (!sessionId) return;
-      try {
-        setLoadingChats(true);
-        const data = await sessionApi.getChats(sessionId);
-        const sorted = [...data].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
-        setChats(sorted);
-      } catch (err) {
-        showErrorToast(t('chats.errors.loadChats'), err instanceof Error ? err.message : undefined);
-        setChats([]);
-      } finally {
-        setLoadingChats(false);
-      }
-    },
-    [t, showErrorToast],
+  // 6. Mark-as-read coalescing and visibility/unseen-thread handling
+  const markRead = useChatMarkRead({
+    sessionList,
+    activeChat,
+    canMarkRead,
+    engineType,
+    messages,
+    loadingMessages: threadQuery.isLoading,
+    messagesError: threadQuery.isError,
+  });
+
+  // 7. WebSocket realtime sync, message alerts, and reconnect recovery
+  const openAlertRef = useRef<(sessionId: string, chatId: string, messageId: string) => void>(() => undefined);
+  const realtime = useChatsRealtimeSync({
+    sessionList,
+    activeChat,
+    canMarkRead,
+    alertsAvailable,
+    markChatRead: markRead.markChatRead,
+    onMessageAppended,
+    openAlertRef,
+  });
+
+  // 8. Message-level actions (react, delete, interactive button click)
+  const { handleReactMessage, handleDeleteMessage, handleClickButton, buttonPromptState } = useChatMessageActions({
+    selectedSessionId,
+    activeChatId: activeChat?.id,
+    selectedSessionPhone: sessionList.selectedSessionPhone,
+  });
+
+  // 9. Global search hit jumping + in-chat search scrolling (MUST come AFTER useChatScrollPosition)
+  const { handleSearchHit, scrollToRow, handleRoomJumpToDate } = useChatSearchJump({
+    sessionList,
+    activeChat,
+    setActiveChat,
+    setActiveTab,
+    setActiveChannel,
+    setActiveStatusContactId,
+    switchTab,
+    openAlertRef,
+    messages,
+    loadingMessages: threadQuery.isLoading,
+    hasMoreMessages: threadQuery.hasNextPage,
+    messagesContainerRef,
+    showRow,
+  });
+
+  // 10. Chat row actions, address book & blocklist queries, cross-tab sync, and action dialogs
+  const rowActionState = useChatRowActions({
+    sessionList,
+    activeChat,
+    setActiveChat,
+    setActiveTab,
+    setContactInfoFor,
+    canWrite,
+    canReadContacts,
+    chatFilter,
+    resolvedPhoneData: tabData.resolvedPhoneData,
+    markRead,
+    chatUpdatedAtRef: realtime.chatUpdatedAtRef,
+    chatUpdateArrivedRef: realtime.chatUpdateArrivedRef,
+  });
+
+  // Sidebar filtering for Chats tab
+  const searching = searchQuery.trim() !== '';
+  const searchedChats = filterChats(chats, searchQuery);
+  const archivedCount = filterChats(chats, '').filter(c => c.archived).length;
+  const shownChats = applyChatListFilter(
+    searching ? searchedChats : searchedChats.filter(c => c.archived === showArchived),
+    chatFilter,
+    rowActionState.savedContactKeys,
+    rowActionState.resolvedPhoneOf,
   );
+  const filteredChats = showArchived
+    ? shownChats
+    : [...shownChats.filter(c => c.pinned), ...shownChats.filter(c => !c.pinned)];
 
-  useEffect(() => {
-    if (selectedSessionId) {
-      void loadChats(selectedSessionId);
-      setActiveChat(null);
-      setActiveChannel(null);
-      setActiveStatusContactId(null);
-      // A staged attachment belongs to a chat in the session being left, so it is dropped here
-      // rather than carried across — the close/reopen round trip that preserves it is scoped to a
-      // single session. Clearing previewUrl runs the revoke effect's cleanup; the composer
-      // unmounts with the closed room and invalidates its own in-flight FileReader.
-      setAttachment(null);
-      setPreviewUrl(null);
-      lastRoomIdRef.current = null;
-    }
-  }, [selectedSessionId, loadChats]);
+  // 11. Focus restoration, composer focus, Escape handling, and media play capture
+  const {
+    chatPageRef,
+    contactToggleRef,
+    closeContactInfo,
+    pagePressRef,
+    requestComposerFocus,
+    handleSelectChat,
+    startReply,
+  } = useChatRoomFocus({
+    selectedSessionId,
+    activeChat,
+    activeChatIdRef: sessionList.activeChatIdRef,
+    activeChannel,
+    activeStatusContactId,
+    activeStatusGroup,
+    showNewChat,
+    roomSearchOpen,
+    showContactInfo,
+    setActiveChat,
+    setActiveChannel,
+    setActiveStatusContactId,
+    setRoomSearchOpen,
+    setContactInfoFor,
+    setShowNewChat,
+    setReplyingTo: draftsAndMedia.setReplyingTo,
+  });
 
-  // Coalesce mark-as-read RPCs per chat: every incoming message in the visible chat raises a
-  // read event, and a per-event POST sprays the gateway into 429s. One trailing call per chat
-  // after a quiet window carries the same effect.
-  const markReadCoalescer = useMemo(
-    () =>
-      createTrailingCoalescer<string>(chatId => {
-        void sessionApi.markChatRead(selectedSessionId, chatId).catch(err => {
-          showWarningToast(t('chats.errors.markRead'), err instanceof Error ? err.message : undefined);
-        });
-      }, MARK_READ_DEBOUNCE_MS),
-    [selectedSessionId, t, showWarningToast],
-  );
-
-  // Flush pending trailing calls on unmount / session switch: the mark-as-read POST is
-  // fire-and-forget (a failure only raises a warning toast), so firing on the way out is safe —
-  // and dropping the pending call would leave the last messages of a quickly-exited chat unread.
-  // The flush closure still references the PREVIOUS session on a session switch, which is exactly
-  // where those queued reads belong.
-  useEffect(() => () => markReadCoalescer.flush(), [markReadCoalescer]);
-
-  const markChatRead = useCallback(
-    (chatId: string) => {
-      markReadCoalescer.call(chatId);
-    },
-    [markReadCoalescer],
-  );
-
-  // 3. WebSocket integration for real-time messages
-  const handleIncomingMessage = useCallback(
-    (event: { sessionId: string; message: Record<string, unknown> }) => {
-      if (event.sessionId !== selectedSessionId) return;
-
-      const newMsg = event.message as unknown as IncomingWsMessage;
-
-      const mappedMessage: ChatMessageView = {
-        id: newMsg.id,
-        waMessageId: newMsg.id,
-        chatId: newMsg.chatId,
-        // For a group post `from` is the group JID, so the sender's name is carried on `contact`.
-        // Persisted rows keep the same value in `chatName`; normalize both to one field for the thread.
-        chatName: newMsg.contact?.pushName ?? newMsg.contact?.name,
-        author: newMsg.author,
-        from: newMsg.from,
-        to: newMsg.to,
-        body: newMsg.body,
-        type: asMessageType(newMsg.type),
-        direction: newMsg.fromMe ? 'outgoing' : 'incoming',
-        status: 'sent',
-        timestamp: newMsg.timestamp,
-        createdAt: new Date(newMsg.timestamp * 1000).toISOString(),
-        metadata: newMsg.metadata || {
-          media: newMsg.media,
-          quotedMessage: newMsg.quotedMessage,
-          call: newMsg.call,
-        },
-        kind: newMsg.kind,
-      };
-
-      // Always write to the React Query cache for this message's session — keeps non-active chats
-      // up to date so re-opening them shows fresh data without a refetch.
-      appendMessage(event.sessionId, newMsg.chatId, mappedMessage);
-
-      // If the message belongs to the currently visible chat, mark-as-read and run the scroll heuristic.
-      if (activeChat && newMsg.chatId === activeChat.id) {
-        markChatRead(activeChat.id);
-        if (!newMsg.fromMe) onMessageAppended('incoming');
-      }
-
-      // Update sidebar chat list. The refetch is REPORTED by the reducer and fired below, never from
-      // inside the updater: React double-invokes updaters under StrictMode, so a side effect in there
-      // ran twice for every message arriving in a chat the sidebar does not have.
-      let needsSidebarRefetch = false;
-      setChats(prevChats => {
-        const result = applyIncomingToChatList(prevChats, newMsg, {
-          activeChatId: activeChat?.id,
-          // A location message's body is the (multi-KB) base64 map thumbnail; show a label instead.
-          locationLabel: `📍 ${t('chats.media.location')}`,
-        });
-        needsSidebarRefetch = result.needsSidebarRefetch;
-        return result.chats;
-      });
-      if (needsSidebarRefetch) {
-        void loadChats(selectedSessionId);
-      }
-    },
-    [selectedSessionId, activeChat, loadChats, markChatRead, appendMessage, onMessageAppended, t],
-  );
-
-  const handleIncomingMessageAck = useCallback(
-    (event: { sessionId: string; messageId: string; status: ChatMessageView['status'] }) => {
-      if (event.sessionId !== selectedSessionId) return;
-
-      // Acks can arrive for any cached chat under this session. Walk every cache entry under
-      // ['messages', event.sessionId, *] and apply the forward-only delivery merge in place.
-      const caches = queryClient.getQueriesData<ChatMessageView[]>({
-        queryKey: ['messages', event.sessionId],
-      });
-      for (const [key, list] of caches) {
-        if (!list) continue;
-        const idx = list.findIndex(m => m.id === event.messageId || m.waMessageId === event.messageId);
-        if (idx === -1) continue;
-        const target = list[idx];
-        // Backend now sends the neutral delivery status directly (no engine-specific ack codes).
-        // Merge forward-only so an out-of-order/replayed lower ack can't downgrade the tick.
-        const nextStatus = mergeDeliveryStatus(target.status, event.status) ?? target.status;
-        const next = list.slice();
-        next[idx] = { ...target, status: nextStatus };
-        queryClient.setQueryData(key, next);
-      }
-    },
-    [selectedSessionId, queryClient],
-  );
-
-  const handleIncomingMessageReaction = useCallback(
-    (event: { sessionId: string; messageId: string; reactions?: Record<string, string> }) => {
-      if (event.sessionId !== selectedSessionId) return;
-
-      // Reactions update `metadata.reactions` while preserving `metadata.media` / `metadata.quotedMessage`,
-      // so we must read the prior message and deep-merge — `updateMessage`'s shallow merge would clobber
-      // the rest of metadata.
-      //
-      // The absent-vs-empty distinction on `reactions` is mergeReactionSnapshot's job; it is a named
-      // function so the behaviour is covered by a test, because nothing here is.
-      const caches = queryClient.getQueriesData<ChatMessageView[]>({
-        queryKey: ['messages', event.sessionId],
-      });
-      for (const [key, list] of caches) {
-        if (!list) continue;
-        const idx = list.findIndex(m => m.id === event.messageId || m.waMessageId === event.messageId);
-        if (idx === -1) continue;
-        const target = list[idx];
-        const next = list.slice();
-        next[idx] = {
-          ...target,
-          metadata: {
-            ...(target.metadata || {}),
-            reactions: mergeReactionSnapshot(target.metadata?.reactions, event.reactions),
-          },
-        };
-        queryClient.setQueryData(key, next);
-      }
-    },
-    [selectedSessionId, queryClient],
-  );
-
-  const handleIncomingMessageRevoked = useCallback(
-    (event: { sessionId: string; id: string; revokedId?: string; type: string }) => {
-      if (event.sessionId !== selectedSessionId) return;
-
-      // Walk every cached chat under this session, find the deleted message and zero it — the
-      // backend emits an empty body; the localized "deleted" label is rendered below. Matching is
-      // in findRevokedIndex: the event carries two candidate ids and wwebjs's `id` alone can miss.
-      const caches = queryClient.getQueriesData<ChatMessageView[]>({
-        queryKey: ['messages', event.sessionId],
-      });
-      for (const [key, list] of caches) {
-        if (!list) continue;
-        const idx = findRevokedIndex(list, event);
-        if (idx === -1) continue;
-        const target = list[idx];
-        const next = list.slice();
-        next[idx] = { ...target, body: '', type: asMessageType(event.type) };
-        queryClient.setQueryData(key, next);
-      }
-    },
-    [selectedSessionId, queryClient],
-  );
-
-  const handleIncomingMessageEdited = useCallback(
-    (event: { sessionId: string; messageId: string; chatId: string; body: string }) => {
-      if (event.sessionId !== selectedSessionId) return;
-
-      const caches = queryClient.getQueriesData<ChatMessageView[]>({
-        queryKey: ['messages', event.sessionId],
-      });
-      let matchedCachedMessage = false;
-      let editedLastMessage = false;
-      for (const [key, list] of caches) {
-        if (!list) continue;
-        const next = applyMessageEdit(list, event);
-        if (next === list) continue;
-        matchedCachedMessage = true;
-        queryClient.setQueryData(key, next);
-
-        // Message caches are chronological; only editing the final row changes the sidebar preview.
-        // Confirm the cache belongs to the event chat before touching that summary.
-        const cachedChatId = Array.isArray(key) && typeof key[2] === 'string' ? key[2] : undefined;
-        const editedIndex = list.findIndex(m => m.id === event.messageId || m.waMessageId === event.messageId);
-        if (cachedChatId === event.chatId && editedIndex === list.length - 1) editedLastMessage = true;
-      }
-      if (editedLastMessage) {
-        setChats(previous =>
-          previous.map(chat => (chat.id === event.chatId ? { ...chat, lastMessage: event.body } : chat)),
-        );
-      } else if (!matchedCachedMessage) {
-        // The chat may never have been opened, so there is no message cache from which to prove
-        // whether this was its latest row. Refresh summaries instead of guessing and overwriting the
-        // sidebar with the body of an older edited message.
-        void loadChats(selectedSessionId);
-      }
-    },
-    [selectedSessionId, queryClient, loadChats],
-  );
-
-  // A contact's new story lands here instead of in the message pipeline; invalidate the statuses
-  // query so the Status tab refetches live. A disabled query (another tab active) just goes stale
-  // and refetches on open — no background fetch either way.
-  const handleStatusReceived = useCallback(
-    (event: { sessionId: string }) => {
-      queryClient.invalidateQueries({ queryKey: ['contact-statuses', event.sessionId] });
-    },
-    [queryClient],
-  );
-
-  // The events object must be referentially stable: useWebSocket re-registers its socket handler
-  // on every identity change, so an inline literal would tear down and re-attach per render.
-  const wsEvents = useMemo(
-    () => ({
-      onMessage: handleIncomingMessage,
-      onMessageAck: handleIncomingMessageAck,
-      onMessageReaction: handleIncomingMessageReaction,
-      onMessageRevoked: handleIncomingMessageRevoked,
-      onMessageEdited: handleIncomingMessageEdited,
-      onStatusReceived: handleStatusReceived,
-    }),
-    [
-      handleIncomingMessage,
-      handleIncomingMessageAck,
-      handleIncomingMessageReaction,
-      handleIncomingMessageRevoked,
-      handleIncomingMessageEdited,
-      handleStatusReceived,
-    ],
-  );
-  const { isConnected, connectionFailed, reconnect, subscribe, unsubscribe } = useWebSocket(wsEvents);
-
-  // A transient WebSocket gap means message.received/ack/revoke events were missed, and the chat
-  // cache uses staleTime: Infinity so it won't refetch on its own. On a reconnect (isConnected
-  // false→true after a prior connect), invalidate the active session's messages so the thread the
-  // gap left stale refreshes. The transition logic is unit-tested in utils/reconnectState.
-  const reconnectHadConnected = useRef(false);
-  const reconnectWasDisconnected = useRef(false);
-  useEffect(() => {
-    const decision = nextReconnectState({
-      isConnected,
-      hadConnected: reconnectHadConnected.current,
-      wasDisconnected: reconnectWasDisconnected.current,
-    });
-    reconnectHadConnected.current = decision.hadConnected;
-    reconnectWasDisconnected.current = decision.wasDisconnected;
-    if (decision.invalidate) {
-      queryClient.invalidateQueries({ queryKey: ['messages', selectedSessionId] });
-      // Statuses are live now (status.received): a story posted during the socket gap would
-      // otherwise stay invisible until a focus refetch.
-      queryClient.invalidateQueries({ queryKey: ['contact-statuses', selectedSessionId] });
-    }
-  }, [isConnected, selectedSessionId, queryClient]);
-
-  useEffect(() => {
-    if (selectedSessionId && isConnected) {
-      subscribe(selectedSessionId, [
-        'message.received',
-        'message.sent',
-        'message.ack',
-        'message.reaction',
-        'message.revoked',
-        'message.edited',
-        'status.received',
-      ]);
-      return () => {
-        unsubscribe(selectedSessionId);
-      };
-    }
-  }, [selectedSessionId, isConnected, subscribe, unsubscribe]);
-
-  // 4. Message history is fetched by useChatMessages (React Query). The active-chat side effects
-  // (mark-as-read + clear sidebar unread badge) live in a small effect below.
-
-  const handleReactMessage = async (msg: ChatMessageView, emoji: string) => {
-    if (!selectedSessionId || !activeChat) return;
-
-    const msgId = msg.waMessageId || msg.id;
-    const currentReactions = msg.metadata?.reactions || {};
-    const sessionPhone = sessions.find(s => s.id === selectedSessionId)?.phone || 'me';
-
-    let alreadyReacted = false;
-    for (const [sender, emo] of Object.entries(currentReactions)) {
-      if ((sender === 'me' || sender.includes(sessionPhone)) && emo === emoji) {
-        alreadyReacted = true;
-        break;
-      }
-    }
-
-    const emojiToSend = alreadyReacted ? '' : emoji;
-
-    try {
-      await messageApi.react(selectedSessionId, {
-        chatId: activeChat.id,
-        messageId: msgId,
-        emoji: emojiToSend,
-      });
-
-      // Deep-merge metadata.reactions so existing media / quotedMessage on metadata survive.
-      const key = messagesQueryKey(selectedSessionId, activeChat.id);
-      queryClient.setQueryData<ChatMessageView[]>(key, (old = []) =>
-        old.map(m => {
-          if (m.id === msg.id || m.waMessageId === msg.id) {
-            const metadata = m.metadata || {};
-            const reactions = { ...(metadata.reactions || {}) };
-            if (emojiToSend === '') {
-              delete reactions['me'];
-            } else {
-              reactions['me'] = emojiToSend;
-            }
-            return { ...m, metadata: { ...metadata, reactions } };
-          }
-          return m;
-        }),
-      );
-    } catch (err) {
-      showErrorToast(t('chats.errors.react'), err instanceof Error ? err.message : undefined);
-    }
+  const handleOpenNewChat = (chat: Chat, sessionId: string) => {
+    if (sessionId !== sessionList.selectedSessionRef.current) return;
+    const listed = sessionList.chatsOwnerRef.current === sessionId;
+    const existing = listed ? sessionList.chatsRef.current.find(c => c.id === chat.id) : undefined;
+    if (listed && !existing) setChats(prev => (prev.some(c => c.id === chat.id) ? prev : [chat, ...prev]));
+    setActiveTab('chats');
+    setActiveChannel(null);
+    setActiveStatusContactId(null);
+    setActiveChat(existing ?? chat);
+    requestComposerFocus();
+    setShowNewChat(false);
+    setChatFilter('all');
+    setSearchQuery('');
   };
 
-  const handleDeleteMessage = async (msg: ChatMessageView) => {
-    if (!selectedSessionId || !activeChat) return;
-    const msgId = msg.waMessageId || msg.id;
-
-    if (!window.confirm(t('chats.deleteConfirm'))) return;
-
-    try {
-      await messageApi.delete(selectedSessionId, {
-        chatId: activeChat.id,
-        messageId: msgId,
-        forEveryone: true,
-      });
-
-      updateMessage(selectedSessionId, activeChat.id, msg.id, { body: '', type: 'revoked' });
-    } catch (err) {
-      showErrorToast(t('chats.errors.delete'), err instanceof Error ? err.message : undefined);
-    }
-  };
-
-  // Side effects when the active chat changes: mark-as-read on the gateway + clear sidebar unread badge.
-  // The message-history fetch is driven by useChatMessages; scroll restoration is driven by
-  // useChatScrollPosition (both keyed off activeChat?.id). Deliberately keying off `activeChat?.id`
-  // (not the whole object) so a sidebar reshuffle that mutates the activeChat instance doesn't re-fire
-  // the mark-as-read RPC for the same chat.
-  useEffect(() => {
+  const handleCopyChatId = async () => {
     if (!activeChat) return;
-    markChatRead(activeChat.id);
-    setChats(prev => prev.map(c => (c.id === activeChat.id ? { ...c, unreadCount: 0 } : c)));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeChat?.id, markChatRead]);
-
-  // --- Global search: jump to a hit's chat (and best-effort scroll to the message) ---
-  // A cross-session hit switches session, which asynchronously reloads the chats list — so the
-  // target chat may not be available at click time. pendingHitRef carries the intent across that
-  // async gap: the chat-select effect picks it up once the list lands, and the scroll effect runs
-  // once the messages have rendered.
-  const pendingHitRef = useRef<{ chatId: string; waMessageId: string } | null>(null);
-
-  const handleSearchHit = useCallback(
-    (hit: SearchHit) => {
-      pendingHitRef.current = { chatId: hit.chatId, waMessageId: hit.waMessageId };
-      if (hit.sessionId !== selectedSessionId) {
-        // Switching session triggers loadChats; the effect below selects the chat once the list lands.
-        setSelectedSessionId(hit.sessionId);
-      } else {
-        const chat = chats.find(c => c.id === hit.chatId);
-        if (chat) {
-          if (chat.kind === 'channel') {
-            // Channels render their own read-only list on the Channels tab, not via activeChat — the
-            // hit's message-highlight is intentionally dropped here since that pane has no per-message scroll target.
-            switchTab('channels');
-            pendingHitRef.current = null;
-          } else if (chat.kind === 'status') {
-            setActiveTab('status');
-            setActiveChat(chat);
-            setActiveChannel(null);
-            setActiveStatusContactId(null);
-          } else {
-            setActiveTab('chats');
-            setActiveChat(chat);
-            setActiveChannel(null);
-            setActiveStatusContactId(null);
-          }
-        } else {
-          pendingHitRef.current = null;
-        }
-      }
-    },
-    [selectedSessionId, chats, switchTab],
-  );
-
-  // After a session switch the chats list reloads — pick up the pending chat once it appears.
-  useEffect(() => {
-    const pending = pendingHitRef.current;
-    if (!pending || activeChat?.id === pending.chatId) return;
-    const chat = chats.find(c => c.id === pending.chatId);
-    if (chat) {
-      if (chat.kind === 'channel') {
-        switchTab('channels');
-        pendingHitRef.current = null;
-      } else if (chat.kind === 'status') {
-        setActiveTab('status');
-        setActiveChat(chat);
-        setActiveChannel(null);
-        setActiveStatusContactId(null);
-      } else {
-        setActiveTab('chats');
-        setActiveChat(chat);
-        setActiveChannel(null);
-        setActiveStatusContactId(null);
-      }
-    }
-  }, [chats, activeChat, switchTab]);
-
-  // Best-effort scroll to the hit message. Runs as a layout effect (after useChatScrollPosition's
-  // own restore on the same commit) so it overrides the bottom/saved jump with no visible flash.
-  // Degrades silently to session+chat selection when the element isn't present — the message is
-  // still visible in the conversation.
-  useLayoutEffect(() => {
-    const pending = pendingHitRef.current;
-    if (!pending || !activeChat || activeChat.id !== pending.chatId) return;
-    if (loadingMessages || messages.length === 0) return;
-    const container = messagesContainerRef.current;
-    if (container) {
-      try {
-        const el = container.querySelector(`[data-wa-message-id="${pending.waMessageId}"]`);
-        if (el instanceof HTMLElement) el.scrollIntoView({ block: 'center' });
-      } catch {
-        // Unexpected chars in the id made the selector invalid — ignore.
-      }
-    }
-    pendingHitRef.current = null;
-  }, [activeChat, loadingMessages, messages, messagesContainerRef]);
-
-  // Helper formats
-  const formatChatTime = useCallback(
-    (timestamp?: number) => {
-      if (!timestamp) return '';
-      const date = new Date(timestamp * 1000);
-      const today = new Date();
-      if (date.toDateString() === today.toDateString()) {
-        return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      }
-      const yesterday = new Date(today);
-      yesterday.setDate(yesterday.getDate() - 1);
-      if (date.toDateString() === yesterday.toDateString()) {
-        return t('chats.yesterday');
-      }
-      return date.toLocaleDateString([], { month: 'short', day: 'numeric' });
-    },
-    [t],
-  );
-
-  // One search box drives all three tabs; each matches on its own fields. Plain consts (not useMemo)
-  // because chats/channelsQuery.data/statusesQuery.data are already stable, query-cached references,
-  // so re-filtering on every render is cheap. See utils/chatFilters for the two status orderings.
-  const filteredChats = filterChats(chats, searchQuery);
-  // The channels zero-state ("not subscribed to any channels") stays keyed on the UNFILTERED list
-  // below, so a non-matching search renders an empty list rather than claiming there are none.
-  const filteredChannels = filterChannels(channelsQuery.data ?? [], searchQuery);
-  const groupedStatuses: ContactStatusGroup[] = groupStatusesByContact(statusesQuery.data ?? [], searchQuery);
-
-  // The open status group, derived — see the activeStatusContactId declaration.
-  const activeStatusGroup = activeStatusContactId
-    ? (groupedStatuses.find(g => g.contact.id === activeStatusContactId) ?? null)
-    : null;
-
-  // The pane heading truncates with an ellipsis, so the untruncated text has to reach the tooltip.
-  const activeStatusTitle = activeStatusGroup
-    ? (activeStatusGroup.contact.name ?? activeStatusGroup.contact.pushName ?? activeStatusGroup.contact.id)
-    : '';
-
-  // Same open-at-newest behavior for the status viewer pane, keyed off the active contact and its
-  // item list. Declared after activeStatusGroup: the viewer follows refetches because the deps are
-  // the derived group's items, not a click-time snapshot.
-  const statusFeedRef = useRef<HTMLDivElement | null>(null);
-  useEffect(() => {
-    const el = statusFeedRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [activeStatusGroup?.contact.id, activeStatusGroup?.items]);
-
-  // Image media items for the lightbox, in render order. `getMediaSrc` reconstructs a usable src
-  // from either a base64 payload or a URL — the ChatMessageView shape stores both in `data`.
-  const imageMedia = useMemo<LightboxItem[]>(
-    () =>
-      messages
-        .filter(m => m.type === 'image' && Boolean(getMediaSrc(m.metadata?.media)))
-        .map(m => ({
-          id: m.id,
-          url: getMediaSrc(m.metadata?.media),
-          alt: m.body || m.metadata?.media?.filename || '',
-          senderName: undefined,
-          timestamp: formatChatTime(m.timestamp || Math.floor(new Date(m.createdAt).getTime() / 1000)),
-        })),
-    [messages, formatChatTime],
-  );
+    if (await copyToClipboard(activeChat.id)) showSuccessToast(t('chats.chatIdCopied'));
+    else showErrorToast(t('common.copyFailed'));
+  };
 
   return (
-    <div className="chats-page">
-      <PageHeader
-        title={t('nav.chats')}
-        subtitle={t('chats.subtitle')}
-        actions={sessions.length > 0 && <GlobalSearch currentSessionId={selectedSessionId} onHit={handleSearchHit} />}
-      />
+    <div
+      className="chats-page"
+      ref={chatPageRef}
+      onPointerDownCapture={e => {
+        pagePressRef.current = e.pointerType;
+      }}
+      onKeyDownCapture={() => {
+        pagePressRef.current = '';
+      }}
+    >
+      <h1 className="visually-hidden">{t('nav.chats')}</h1>
 
-      {/* Real-time connection permanently dropped — let the user re-establish it instead of
-          silently showing stale chats. */}
-      {connectionFailed && (
-        <div className="chats-reconnect-banner" role="alert">
-          <AlertCircle size={16} />
-          <span>{t('common.disconnected')}</span>
-          <button className="btn-secondary" onClick={reconnect}>
-            {t('common.refresh')}
-          </button>
-        </div>
-      )}
-
-      {loadingSessions ? (
-        <div className="chats-loading-container">
-          <Loader2 className="animate-spin" size={32} />
-          <p>{t('common.loading')}</p>
-        </div>
-      ) : sessions.length === 0 ? (
-        <div className="chats-error-state">
-          <AlertCircle size={48} className="text-warn" />
-          <h3>{t('chats.noSessionsTitle')}</h3>
-          <p>
-            <Trans i18nKey="chats.noSessionsDesc">
-              Please connect a WhatsApp session from the <strong>Sessions</strong> menu first to use the chat feature.
-            </Trans>
-          </p>
-        </div>
-      ) : (
-        <div className={`chats-layout ${activeChat || activeChannel || activeStatusGroup ? 'has-active-chat' : ''}`}>
-          {/* LEFT SIDEBAR: session & chat rooms */}
+      <ChatsStatusGate
+        connectionFailed={realtime.connectionFailed}
+        onReconnect={realtime.reconnect}
+        chatsFailure={chatsFailure}
+        loadingChats={loadingChats}
+        onRetryChats={() => void sessionList.loadChats(selectedSessionId)}
+        loadingSessions={sessionList.loadingSessions}
+        sessionsFailure={sessionList.sessionsFailure}
+        onRetrySessions={() => void sessionList.loadSessions()}
+        hasSessions={sessions.length > 0}
+      >
+        <div
+          className={`chats-layout ${activeChat || activeChannel || activeStatusGroup ? 'has-active-chat' : ''} ${
+            activeChat && showContactInfo ? 'has-contact-info' : ''
+          }`}
+        >
           <ChatSidebar
             sessions={sessions}
+            pickerSessions={sessionList.listedSessions}
             selectedSessionId={selectedSessionId}
             onSelectSession={setSelectedSessionId}
             activeTab={activeTab}
             onSwitchTab={switchTab}
             searchQuery={searchQuery}
             onSearchQueryChange={setSearchQuery}
-            onComposeStatus={() => setComposeOpen(true)}
-            formatChatTime={formatChatTime}
+            onComposeStatus={() => {
+              if (canSendStatus) setComposeOpen(true);
+            }}
+            formatChatTime={draftsAndMedia.formatChatTime}
+            messageSearch={
+              canSearch ? <GlobalSearch currentSessionId={selectedSessionId} onHit={handleSearchHit} /> : null
+            }
+            messageAlerts={
+              alertsAvailable
+                ? { enabled: realtime.messageAlerts.enabled, onToggle: realtime.messageAlerts.toggle }
+                : undefined
+            }
+            onNewChat={canWrite ? () => setShowNewChat(true) : undefined}
+            newChatPanel={
+              canWrite && showNewChat ? (
+                <NewChatPanel
+                  sessionId={selectedSessionId}
+                  onOpenChat={handleOpenNewChat}
+                  findListedChat={sessionList.findListedChat}
+                  onClose={() => setShowNewChat(false)}
+                />
+              ) : null
+            }
             chatsTab={{
-              loading: loadingChats,
+              loading:
+                loadingChats ||
+                (chatFilter === 'unknown' &&
+                  Boolean(selectedSessionId) &&
+                  rowActionState.contactsQuery.isPending &&
+                  !rowActionState.contactsFailed),
+              filterError:
+                canReadContacts && rowActionState.contactsFailed
+                  ? {
+                      retrying: rowActionState.contactsQuery.isFetching,
+                      onRetry: () => {
+                        if (canReadContactsRef.current) void rowActionState.contactsQuery.refetch();
+                      },
+                    }
+                  : undefined,
               chats: filteredChats,
+              filter: chatFilter,
+              onFilterChange: setChatFilter,
+              rowActions: rowActionState.rowActions,
+              archive: { count: archivedCount, showing: showArchived, onToggle: () => setShowArchived(v => !v) },
               activeChatId: activeChat?.id,
-              pictures: listPics.data,
-              onSelectChat: setActiveChat,
+              pictures: tabData.listPics.data,
+              drafts: draftsAndMedia.sessionDrafts,
+              onSelectChat: handleSelectChat,
             }}
             channelsTab={{
-              engineLoading: currentEngine.isLoading,
-              supported: channelsSupported,
-              query: channelsQuery,
-              channels: filteredChannels,
+              engineLoading: engineType === null,
+              supported: tabData.channelsSupported,
+              query: tabData.channelsQuery,
+              channels: tabData.filteredChannels,
               activeChannelId: activeChannel?.id,
               onSelectChannel: setActiveChannel,
             }}
             statusTab={{
-              loading: statusesQuery.isLoading,
-              error: statusesQuery.isError,
-              groups: groupedStatuses,
+              loading: tabData.statusesQuery.isLoading,
+              error: tabData.statusesQuery.isError,
+              groups: tabData.groupedStatuses,
               activeContactId: activeStatusContactId,
               onSelectContact: setActiveStatusContactId,
             }}
           />
 
-          {/* RIGHT VIEW: active chat room */}
-          <main className="chats-room">
+          <div className="chats-room">
             {activeChat ? (
               <div className="room-container">
-                {/* Room header */}
-                <header className="room-header">
-                  <button className="room-back" onClick={() => setActiveChat(null)} aria-label={t('common.back')}>
-                    <ArrowLeft size={20} />
-                  </button>
-                  <div className="room-avatar">
-                    {activePp.data ? (
-                      <img
-                        src={activePp.data}
-                        alt=""
-                        // Signed CDN URLs rotate every few hours; refetch the slice on a stale load.
-                        onError={() => activePp.refetch()}
-                      />
-                    ) : (
-                      <KindIcon kind={activeChat.kind} />
-                    )}
-                  </div>
-                  <div className="room-contact-info">
-                    <h3>{activeChat.name || activeChat.id.split('@')[0]}</h3>
-                    {/* Personal chats show the prettified phone number — local formatting for
-                        @c.us ids, engine-resolved for @lid privacy ids (which are NOT phones and
-                        must never be formatted as one). Groups fall back to a semantic label;
-                        the raw JID follows below for the technical case. */}
-                    <span className="room-contact-phone">
-                      {activePhoneText ??
-                        (activeChat.isGroup ? t('chats.groupSubtitle') : t('chats.privateContactSubtitle'))}
-                    </span>
-                    {/* Raw JID preserved for the technical case (the gateway speaks JIDs everywhere:
-                        webhooks, message rows, lid resolution). Monospace + muted so it doesn't compete
-                        with the human-facing name/number. */}
-                    <span className="room-contact-jid" title={activeChat.id}>
-                      {activeChat.id}
-                    </span>
-                  </div>
-                </header>
+                <h2 className="visually-hidden">{activeChatTitle}</h2>
+                <ChatRoomHeader
+                  sessionId={selectedSessionId}
+                  activeChat={activeChat}
+                  currentChat={chats.find(c => c.id === activeChat.id) ?? activeChat}
+                  title={activeChatTitleText}
+                  phoneSubtitle={
+                    activePhoneText && named ? (
+                      <span className="room-contact-phone" title={activePhoneText}>
+                        <bdi dir="ltr">{activePhoneText}</bdi>
+                      </span>
+                    ) : null
+                  }
+                  pictureUrl={tabData.activePp.data}
+                  onAvatarError={() => {
+                    if (canReadContactsRef.current) void tabData.activePp.refetch();
+                  }}
+                  contactInfoLabel={contactInfoLabel}
+                  showContactInfo={showContactInfo}
+                  onToggleContactInfo={() => setContactInfoFor(showContactInfo ? '' : openRoomKey)}
+                  contactToggleRef={contactToggleRef}
+                  canSearch={canSearch}
+                  roomSearchOpen={roomSearchOpen}
+                  onRoomSearchOpenChange={setRoomSearchOpen}
+                  onSearchHit={hit => scrollToRow(row => row.dataset.waMessageId === hit.waMessageId)}
+                  onJumpToDate={handleRoomJumpToDate}
+                  rowActions={rowActionState.rowActions}
+                  onCopyChatId={() => void handleCopyChatId()}
+                  onCloseChat={() => setActiveChat(null)}
+                />
 
-                {/* Messages body (list, media, reactions, scroll-to-bottom) — components/chats/ChatThread. */}
                 <ChatThread
                   sessionId={selectedSessionId}
                   activeChat={activeChat}
                   messages={messages}
-                  loadingMessages={loadingMessages}
-                  messagesError={messagesError}
+                  loadingMessages={threadQuery.isLoading}
+                  messagesError={threadQuery.isError}
                   messagesContainerRef={messagesContainerRef}
+                  hasMoreMessages={Boolean(threadQuery.hasNextPage)}
+                  loadingOlderMessages={threadQuery.isFetchingNextPage}
+                  refreshFailed={refreshFailed({
+                    isRefetchError: threadRefreshError,
+                    isFetchNextPageError: olderPageError,
+                  })}
+                  refreshing={threadQuery.isFetching}
+                  onLoadOlderMessages={handleLoadOlderMessages}
                   onMediaLoad={onMediaLoad}
-                  onOpenImage={messageId => {
-                    const idx = imageMedia.findIndex(x => x.id === messageId);
-                    if (idx >= 0) setLightboxIndex(idx);
-                  }}
-                  onReply={setReplyingTo}
+                  measureMedia={measureMedia}
+                  onOpenImage={draftsAndMedia.handleOpenImage}
+                  onReply={startReply}
                   onReact={handleReactMessage}
                   onDelete={handleDeleteMessage}
+                  onClickButton={handleClickButton}
+                  buttonPromptState={buttonPromptState}
                 />
 
-                {/* Composer: attachment preview, emoji panel, reply banner, input bar —
-                    components/chats/ChatComposer. */}
                 <ChatComposer
                   selectedSessionId={selectedSessionId}
                   activeChat={activeChat}
-                  replyingTo={replyingTo}
-                  setReplyingTo={setReplyingTo}
+                  replyingTo={draftsAndMedia.replyingTo}
+                  setReplyingTo={draftsAndMedia.setReplyingTo}
                   onMessageAppended={onMessageAppended}
-                  setChats={setChats}
-                  messageInput={messageInput}
-                  setMessageInput={setMessageInput}
-                  attachment={attachment}
-                  setAttachment={setAttachment}
-                  previewUrl={previewUrl}
-                  setPreviewUrl={setPreviewUrl}
+                  onSent={sessionList.promoteSentChat}
+                  onSendConfirmed={draftsAndMedia.handleSendConfirmed}
+                  onSendFailed={draftsAndMedia.restoreRefusedDraft}
+                  initialDraft={draftsAndMedia.chatDrafts[openRoomKey] ?? ''}
+                  draftsRef={draftsAndMedia.draftsRef}
+                  retryKeysRef={draftsAndMedia.retryKeysRef}
+                  composerHandleRef={draftsAndMedia.composerHandleRef}
+                  attachment={draftsAndMedia.attachment}
+                  setAttachment={draftsAndMedia.setAttachment}
+                  previewUrl={draftsAndMedia.previewUrl}
+                  setPreviewUrl={draftsAndMedia.setPreviewUrl}
                 />
               </div>
             ) : activeChannel ? (
-              // Read-only channel pane: no send footer, reactions, delete, reply, or markChatRead —
-              // subscribed channels are a broadcast feed, not a two-way conversation.
-              <div key={activeChannel.id} className="channel-room">
-                <header className="chats-room-header">
-                  <button className="room-back" onClick={() => setActiveChannel(null)} aria-label={t('common.back')}>
-                    <ArrowLeft size={20} />
-                  </button>
-                  <Megaphone size={20} />
-                  <h2 title={activeChannel.name}>{activeChannel.name}</h2>
-                </header>
-                <div className="messages-list" ref={channelFeedRef}>
-                  {channelMessages.isLoading ? (
-                    <div className="messages-loading">
-                      <Loader2 className="animate-spin" size={32} />
-                      <span>{t('chats.loadingMessages')}</span>
-                    </div>
-                  ) : channelMessages.error ? (
-                    <div className="messages-empty">
-                      <MessageSquare size={32} />
-                      <span>{t('chats.loadMessagesError')}</span>
-                    </div>
-                  ) : (channelMessages.data ?? []).length === 0 ? (
-                    <div className="messages-empty">
-                      <MessageSquare size={32} />
-                      <span>{t('chats.noMessagesInChat')}</span>
-                    </div>
-                  ) : (
-                    (channelMessages.data ?? []).map(m => (
-                      <div key={m.id} className="message-bubble incoming">
-                        {m.hasMedia && m.mediaUrl && <img className="channel-media" src={m.mediaUrl} alt="" />}
-                        {m.body && <MessageBody text={m.body} className="message-text" />}
-                        <span className="message-time">{formatChatTime(m.timestamp)}</span>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
+              <ChannelRoomPane
+                key={activeChannel.id}
+                channel={activeChannel}
+                messages={tabData.visibleChannelMessages}
+                isLoading={tabData.channelMessages.isLoading}
+                error={tabData.channelMessages.error}
+                formatChatTime={draftsAndMedia.formatChatTime}
+                onClose={() => setActiveChannel(null)}
+              />
             ) : activeStatusGroup ? (
-              // Read-only status viewer: no send footer, reactions, delete, reply, or markChatRead —
-              // statuses are ephemeral broadcast posts, not a two-way conversation.
-              <div key={activeStatusGroup.contact.id} className="channel-room">
-                <header className="chats-room-header">
-                  <button
-                    className="room-back"
-                    onClick={() => setActiveStatusContactId(null)}
-                    aria-label={t('common.back')}
-                  >
-                    <ArrowLeft size={20} />
-                  </button>
-                  <CircleDashed size={20} />
-                  <h2 title={activeStatusTitle}>{activeStatusTitle}</h2>
-                </header>
-                <div className="messages-list" ref={statusFeedRef}>
-                  {activeStatusGroup.items.map(item => (
-                    <div
-                      key={item.id}
-                      className="message-bubble incoming"
-                      // A text status keeps the look it was posted with: background colour (white
-                      // text like WhatsApp) and the closest generic font family we have for the
-                      // proprietary WhatsApp font slots.
-                      style={
-                        item.type === 'text' && (item.backgroundColor || item.font)
-                          ? {
-                              ...(item.backgroundColor ? { backgroundColor: item.backgroundColor, color: '#fff' } : {}),
-                              ...statusFontStyle(item.font),
-                            }
-                          : undefined
-                      }
-                    >
-                      {item.mediaUrl && (
-                        <StatusMedia
-                          sessionId={selectedSessionId || null}
-                          statusId={item.id}
-                          type={item.type === 'video' ? 'video' : item.type === 'voice' ? 'audio' : 'image'}
-                        />
-                      )}
-                      {item.caption && <MessageBody text={item.caption} className="message-text" />}
-                      <span className="message-time">
-                        {formatChatTime(Math.floor(new Date(item.timestamp).getTime() / 1000))}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </div>
+              <StatusRoomPane
+                key={activeStatusGroup.contact.id}
+                group={activeStatusGroup}
+                sessionId={selectedSessionId}
+                formatChatTime={draftsAndMedia.formatChatTime}
+                onClose={() => setActiveStatusContactId(null)}
+              />
             ) : (
               <div className="chats-room-placeholder">
                 <MessageSquare size={80} className="placeholder-icon" />
@@ -1043,24 +517,57 @@ export function Chats() {
                 <p>{t('chats.placeholderDesc')}</p>
               </div>
             )}
-          </main>
+          </div>
+
+          {activeChat && showContactInfo && (
+            <ContactInfoPanel
+              chat={activeChat}
+              title={activeChatTitleText}
+              label={contactInfoLabel}
+              named={Boolean(named)}
+              phoneText={activePhoneText}
+              pictureUrl={tabData.activePp.data}
+              onAvatarError={() => {
+                if (canReadContactsRef.current) void tabData.activePp.refetch();
+              }}
+              onClose={closeContactInfo}
+              chatIdDetail={
+                <dd className="mono">
+                  <bdi dir="ltr" title={activeChat.id}>
+                    {activeChat.id}
+                  </bdi>
+                  <button
+                    type="button"
+                    className="icon-btn small"
+                    onClick={() => void handleCopyChatId()}
+                    title={t('chats.copyChatId')}
+                    aria-label={t('chats.copyChatId')}
+                  >
+                    <Copy size={14} />
+                  </button>
+                </dd>
+              }
+            />
+          )}
         </div>
-      )}
+      </ChatsStatusGate>
 
-      <MediaLightbox
-        items={imageMedia}
-        index={lightboxIndex}
-        onClose={() => setLightboxIndex(null)}
-        onNavigate={setLightboxIndex}
+      <ChatModals
+        selectedSessionId={selectedSessionId}
+        sessions={sessions}
+        lightbox={{
+          items: draftsAndMedia.imageMedia,
+          index: draftsAndMedia.lightboxIndex,
+          onClose: draftsAndMedia.handleCloseLightbox,
+          onNavigate: draftsAndMedia.handleNavigateLightbox,
+        }}
+        dialogs={rowActionState}
+        composeOpen={composeOpen}
+        onCloseCompose={() => setComposeOpen(false)}
+        onStatusPosted={() => {
+          if (canReadStatusRef.current && activeTabRef.current === 'status') void tabData.statusesQuery.refetch();
+        }}
       />
-
-      {composeOpen && (
-        <StatusComposeModal
-          sessionId={selectedSessionId}
-          onClose={() => setComposeOpen(false)}
-          onPosted={() => statusesQuery.refetch()}
-        />
-      )}
     </div>
   );
 }

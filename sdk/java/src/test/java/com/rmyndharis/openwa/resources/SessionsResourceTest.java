@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.rmyndharis.openwa.ClientConfig;
 import com.rmyndharis.openwa.OpenWAClient;
 import com.rmyndharis.openwa.http.HttpMethod;
+import com.rmyndharis.openwa.model.ListSessionsQuery;
 import com.rmyndharis.openwa.model.RequestPairingCodeRequest;
 import com.rmyndharis.openwa.model.SetOwnPresenceRequest;
 import com.rmyndharis.openwa.support.MockTransport;
@@ -25,6 +26,17 @@ class SessionsResourceTest {
     }
 
     @Test
+    void listSerializesNameFilter() {
+        tx.respond(200, "[]");
+        client.sessions.list(ListSessionsQuery.builder().name("my-bot").build());
+        assertEquals("http://h/api/sessions?name=my-bot", tx.lastRequest().url());
+
+        tx.respond(200, "[]");
+        client.sessions.list(new ListSessionsQuery(5, 0));
+        assertEquals("http://h/api/sessions?limit=5&offset=0", tx.lastRequest().url());
+    }
+
+    @Test
     void getEncodesId() {
         tx.respond(200, "{\"id\":\"a/b\",\"name\":\"n\",\"status\":\"ready\"}");
         client.sessions.get("a/b");
@@ -37,6 +49,22 @@ class SessionsResourceTest {
         client.sessions.start("s");
         assertEquals("http://h/api/sessions/s/start", tx.lastRequest().url());
         assertEquals(HttpMethod.POST, tx.lastRequest().method());
+    }
+
+    @Test
+    void startForwardsOptionalRelinkQuery() {
+        tx.respond(200, "{\"id\":\"s\",\"name\":\"n\",\"status\":\"initializing\"}");
+        client.sessions.start("s", true);
+        assertEquals("http://h/api/sessions/s/start?relink=true", tx.lastRequest().url());
+        assertEquals(HttpMethod.POST, tx.lastRequest().method());
+
+        tx.respond(200, "{\"id\":\"s\",\"name\":\"n\",\"status\":\"initializing\"}");
+        client.sessions.start("s", false);
+        assertEquals("http://h/api/sessions/s/start?relink=false", tx.lastRequest().url());
+
+        tx.respond(200, "{\"id\":\"s\",\"name\":\"n\",\"status\":\"initializing\"}");
+        client.sessions.start("s", null);
+        assertEquals("http://h/api/sessions/s/start", tx.lastRequest().url());
     }
 
     @Test

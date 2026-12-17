@@ -3,6 +3,8 @@ import { buildVCard } from './vcard';
 describe('buildVCard', () => {
   it('strips CR/LF from name and number so extra vCard lines cannot be injected', () => {
     const vcard = buildVCard({ name: 'Alice\r\nEMAIL:attacker@evil.com', number: '+1 234\r\nNOTE:x' });
+    // A bare CR left behind would still read as a line break to some vCard consumers.
+    expect(vcard).not.toMatch(/\r/);
     const lines = vcard.split('\n');
     // No injected lines — exactly the five canonical vCard lines. The crafted text is folded into the
     // FN/TEL values as inline text rather than becoming a standalone EMAIL/NOTE property line.
@@ -15,6 +17,16 @@ describe('buildVCard', () => {
   it('reduces the waid to digits only', () => {
     const vcard = buildVCard({ name: 'Bob', number: '+1 (234) 567-8900' });
     expect(vcard).toContain('waid=12345678900:');
+  });
+
+  // WhatsApp Web reads `<n>.0@c.us` as the account `<n>`, and a device suffix names one of its devices.
+  it.each(['628123456789.0@c.us', '628123456789:12@s.whatsapp.net'])('takes the waid of %s from its number', number => {
+    expect(buildVCard({ name: 'Dan', number })).toContain('waid=628123456789:');
+  });
+
+  // Another agent is not the account, and the digits of the whole user part are some stranger's number.
+  it('gives no waid for a phone id naming an agent other than .0', () => {
+    expect(buildVCard({ name: 'Dan', number: '628123456789.1@c.us' })).toContain('waid=:628123456789.1@c.us');
   });
 
   it('produces a VERSION:3.0 vCard with FN and TEL', () => {

@@ -1,7 +1,18 @@
-import { ExecutionContext, Injectable } from '@nestjs/common';
-import { ThrottlerGuard } from '@nestjs/throttler';
-import { resolveClientIp, RequestLike } from '../utils/ip';
+import { ExecutionContext, Injectable, Optional } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { Reflector } from '@nestjs/core';
+import {
+  InjectThrottlerOptions,
+  InjectThrottlerStorage,
+  normalizeIp,
+  ThrottlerGuard,
+  type ThrottlerLimitDetail,
+  type ThrottlerModuleOptions,
+  type ThrottlerStorage,
+} from '@nestjs/throttler';
+import { parseTrustedProxies, resolveClientIp, RequestLike } from '../utils/ip';
 import { createLogger } from '../services/logger.service';
+import { verifyForwardedHop } from './inter-node-proxy-auth';
 
 const logger = createLogger('ProxyAwareThrottlerGuard');
 
@@ -25,22 +36,40 @@ const LIBRARY_DEFAULT_SKIP_KEY = 'THROTTLER:SKIPdefault';
  * This reuses the same trusted-proxy-aware resolution as ApiKeyGuard: with no
  * TRUSTED_PROXIES configured it falls back to the socket IP (no behavior change and no
  * XFF-spoofing risk); with trusted proxies it keys on the real forwarded client IP.
+ *
+ * The resolved address is normalized through `@nestjs/throttler`'s `normalizeIp`:
+ * IPv6 addresses are masked to `ipv6SubnetPrefix` (default /64) so that an IPv6 client
+ * cannot evade rate limits by rotating addresses within its subnet, while IPv4,
+ * IPv4-mapped, and loopback addresses remain unchanged.
  */
 @Injectable()
 export class ProxyAwareThrottlerGuard extends ThrottlerGuard {
   /**
    * The shared-bucket condition is deployment-wide, so the warning fires once per guard instance.
    * In practice that is once per process: this guard runs as the singleton APP_GUARD. The only other
-   * instance is InstanceThrottlerGuard, whose defensive super.getTracker fallback (missing route
-   * params) is unreachable on the real ingress route, so at most one extra line could ever appear.
+   * instance is InstanceThrottlerGuard on the ingress route, which keys on this tracker too, so at
+   * most one extra line can appear.
    */
   private warnedSharedProxyBucket = false;
 
+  constructor(
+    @InjectThrottlerOptions() options: ThrottlerModuleOptions,
+    @InjectThrottlerStorage() storageService: ThrottlerStorage,
+    reflector: Reflector,
+    @Optional() private readonly configService?: ConfigService,
+  ) {
+    super(options, storageService, reflector);
+  }
+
+  private resolveProxySecret(): string | undefined {
+    const raw = this.configService
+      ? this.configService.get<unknown>('session.proxySecret')
+      : process.env.SESSION_PROXY_SECRET;
+    return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : undefined;
+  }
+
   protected getTracker(req: Record<string, unknown>): Promise<string> {
-    const trustedProxies = (process.env.TRUSTED_PROXIES || '')
-      .split(',')
-      .map(proxy => proxy.trim())
-      .filter(Boolean);
+    const trustedProxies = parseTrustedProxies(process.env.TRUSTED_PROXIES);
     // An X-Forwarded-For header with an empty TRUSTED_PROXIES is the silent self-DoS this guard
     // exists to prevent: every client collapses onto the proxy's socket address, so all traffic
     // shares ONE bucket per tier and one abuser rate-limits everyone. The header itself must stay
@@ -57,7 +86,8 @@ export class ProxyAwareThrottlerGuard extends ThrottlerGuard {
         );
       }
     }
-    return Promise.resolve(resolveClientIp(req as unknown as RequestLike, trustedProxies));
+    const clientIp = resolveClientIp(req as unknown as RequestLike, trustedProxies);
+    return Promise.resolve(normalizeIp(clientIp, this.ipv6SubnetPrefix));
   }
 
   /**
@@ -76,6 +106,68 @@ export class ProxyAwareThrottlerGuard extends ThrottlerGuard {
       context.getHandler(),
       context.getClass(),
     ]);
-    return Promise.resolve(skip === true);
+    if (skip === true) return Promise.resolve(true);
+
+    const secret = this.resolveProxySecret();
+    if (!secret) return Promise.resolve(false);
+    if (typeof context.getType === 'function' && context.getType() !== 'http') {
+      return Promise.resolve(false);
+    }
+
+    const http = typeof context.switchToHttp === 'function' ? context.switchToHttp() : undefined;
+    const req = http?.getRequest<{
+      method?: unknown;
+      originalUrl?: unknown;
+      url?: unknown;
+      headers?: Record<string, string | string[] | undefined>;
+    }>();
+    if (!req || typeof req.method !== 'string') return Promise.resolve(false);
+
+    const path =
+      typeof req.originalUrl === 'string' && req.originalUrl.length > 0
+        ? req.originalUrl
+        : typeof req.url === 'string'
+          ? req.url
+          : '';
+    return Promise.resolve(
+      verifyForwardedHop({
+        secret,
+        headers: req.headers,
+        method: req.method,
+        path,
+      }),
+    );
+  }
+
+  /**
+   * Emit a plain `Retry-After` alongside the library's `Retry-After-<window>`.
+   *
+   * The base guard suffixes the header with the tier name (`Retry-After-short` here, and
+   * `Retry-After-ingress-ip` on the ingress route, where IngressService sets `Retry-After-instance`
+   * and the plain header itself). That is useful for telling an operator which bucket shed a
+   * request and useless to every HTTP client, none of which look for those spellings. A shed
+   * request therefore advertised a retry hint nothing could read, and a caller that retries a 429
+   * only when the response carries `Retry-After` gave up instead of coming back. Written BEFORE
+   * delegating, so the suffixed header and the exception are untouched.
+   *
+   * Known ceiling: the first blocked window wins. Tiers are evaluated in order, so the value is the
+   * shortest blocked window rather than the longest. That can cost a caller one wasted retry, but it
+   * never advertises a wait shorter than the window that actually answered. Reporting the maximum
+   * would mean evaluating every tier before answering, which is a much larger change.
+   */
+  protected async throwThrottlingException(
+    context: ExecutionContext,
+    throttlerLimitDetail: ThrottlerLimitDetail,
+  ): Promise<void> {
+    // The same flag the base guard gates its own header on. A per-tier `setHeaders` is not visible
+    // from here; this application configures neither, so both default to true.
+    if (this.commonOptions.setHeaders ?? true) {
+      const { res } = this.getRequestResponse(context);
+      (res as { header: (name: string, value: string) => void }).header(
+        'Retry-After',
+        String(throttlerLimitDetail.timeToBlockExpire),
+      );
+    }
+    await super.throwThrottlingException(context, throttlerLimitDetail);
   }
 }

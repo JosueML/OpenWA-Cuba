@@ -2,7 +2,8 @@ import { Controller, Get } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse } from '@nestjs/swagger';
 import { SettingsResponseDto } from './dto/settings-response.dto';
 import { ConfigService } from '@nestjs/config';
-import { RequireRole, RequireUnscopedKey } from '../auth/decorators/auth.decorators';
+import { Capability, RequireRole, RequireUnscopedKey } from '../auth/decorators/auth.decorators';
+import { ApiKeyCapability } from '../auth/api-key-permissions';
 import { ApiKeyRole } from '../auth/entities/api-key.entity';
 import { isSwaggerEnabled } from '../../config/bootstrap-security';
 
@@ -37,9 +38,10 @@ export class SettingsController {
       general: {
         // The real advertised base URL (BASE_URL — the same value the startup banner and ingress URLs
         // use), not a hardcoded localhost guess that ignores the operator's configured host.
-        apiBaseUrl: process.env.BASE_URL || `http://localhost:${port}`,
+        apiBaseUrl: process.env.BASE_URL?.trim() || `http://localhost:${port}`,
         // The engine auto-reconnects on a transient disconnect by default (there is no global off
-        // switch; reconnection is bounded per-session by RECONNECT_MAX_ATTEMPTS). Reporting a hardcoded
+        // switch; attempts are unlimited unless a session sets config.maxReconnectAttempts, which on
+        // Baileys bounds only the reconnect after a logged-out close, not a transient drop). Reporting a hardcoded
         // `false` for a non-existent `engine.autoReconnect` key was actively misleading.
         autoReconnect: true,
         debugMode: this.configService.get<boolean>('database.logging', false),
@@ -51,14 +53,16 @@ export class SettingsController {
         // — otherwise the panel reports docs enabled in production where they are actually disabled.
         enableDocs: isSwaggerEnabled(process.env.ENABLE_SWAGGER, process.env.NODE_ENV),
       },
+      // Fixed placeholders: no notification feature exists, so nothing here may report one as on.
       notifications: {
         emailEnabled: false,
         notificationEmail: '',
-        webhookAlerts: true,
+        webhookAlerts: false,
       },
     };
   }
 
+  @Capability(ApiKeyCapability.SETTINGS_READ)
   @Get()
   @RequireRole(ApiKeyRole.ADMIN)
   @RequireUnscopedKey()

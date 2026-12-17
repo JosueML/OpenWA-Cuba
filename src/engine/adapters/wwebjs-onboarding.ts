@@ -10,18 +10,26 @@ export const ONBOARDING_DEFAULT_CONTINUE_LABEL = 'Continue';
  * Extra confirm-button labels for a deployment whose WhatsApp Web does not render this modal in
  * English, comma-separated (`WWEBJS_ONBOARDING_CONTINUE_LABELS=Continuar,Weiter`).
  *
- * Needed because the match is on visible text and WhatsApp controls those strings — we are not going
- * to carry its translation table. Read per probe, not cached, so an operator can correct a running
- * deployment through the infra config without a restart.
+ * Needed because the match is on visible text and WhatsApp controls those strings; we are not going
+ * to carry its translation table. The value comes from the environment loaded at boot, so a label
+ * added later takes effect only after OpenWA itself restarts; stopping and starting a session is not
+ * enough.
  *
  * Supplying labels also drops the heading requirement for THOSE labels: the English heading regex
  * would reject a localised modal anyway, so requiring both would make the setting useless. That is a
- * deliberate, operator-opted-in loosening — see {@link probeOnboardingModal}.
+ * deliberate, operator-opted-in loosening, bounded by requiring the button to sit inside a visible
+ * dialog; see {@link probeOnboardingModal}.
+ *
+ * Copy a label exactly as the unrecognised-dialog warning prints it: both sides compare with control
+ * characters and whitespace runs collapsed to one space. The warning cuts a label at 40 characters,
+ * so a longer one does not match as printed; a real confirm label is far shorter.
  */
 export function resolveOnboardingContinueLabels(): string[] {
   const extra = (process.env.WWEBJS_ONBOARDING_CONTINUE_LABELS ?? '')
     .split(',')
-    .map(label => label.trim())
+    // Whitespace runs read as one space, the same as the probe and the printed label, so a label
+    // pasted from a log with a doubled space or an NBSP still matches.
+    .map(label => label.replace(/\s+/g, ' ').trim())
     .filter(Boolean);
   return [ONBOARDING_DEFAULT_CONTINUE_LABEL, ...extra];
 }
@@ -43,20 +51,25 @@ export function resolveOnboardingContinueLabels(): string[] {
  * against `<body>` would just be the loose text test again.
  *
  * LANGUAGE. The default label and the heading are English, and the modal is rendered in whatever
- * language WhatsApp Web decides. Two things address that, both defaulting to today's behaviour:
- * the launch args pin `--lang` so the page has a deterministic locale, and an operator can add
- * their own labels (see {@link resolveOnboardingContinueLabels}). An operator-supplied label matches
- * WITHOUT the heading check — the English heading would reject a localised modal regardless, so
- * requiring both would make the setting inert. The default `Continue` keeps the heading requirement,
- * so the out-of-the-box false-positive surface is unchanged.
+ * language WhatsApp Web decides. The launch args pin `--lang=en-US`, which settles the browser's
+ * locale but not necessarily WhatsApp Web's: a deployment on a Portuguese account still reported the
+ * modal in Portuguese (#1679). Another language is covered by an operator-supplied label (see
+ * {@link resolveOnboardingContinueLabels}), which matches WITHOUT the heading check: the English
+ * heading would reject a localised modal regardless, so requiring both would make the setting inert.
+ * It does require a `[role="dialog"]` or `[aria-modal="true"]` ancestor, so the word is only clicked
+ * where a modal can be.
+ * The default `Continue` keeps the heading requirement, so the out-of-the-box false-positive surface
+ * is unchanged.
  */
 export function probeOnboardingModal(options?: { labels?: string[]; headingOptionalFor?: string[] }): {
   modalPresent: boolean;
   dismissed: boolean;
 } {
+  // Rendered size only: display: none leaves no box, while offsetParent is also null for a position: fixed element,
+  // which is how modal layers are commonly drawn.
   const isVisible = (el: Element): boolean => {
     const rect = (el as HTMLElement).getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0 && (el as HTMLElement).offsetParent !== null;
+    return rect.width > 0 && rect.height > 0;
   };
   const labels = options?.labels?.length ? options.labels : ['Continue'];
   const headingOptional = new Set(options?.headingOptionalFor ?? []);
@@ -64,10 +77,31 @@ export function probeOnboardingModal(options?: { labels?: string[]; headingOptio
   // older builds. Matching only the ASCII form means never recognising the real modal.
   const heading = /what[’']?s new/i;
   const candidates = Array.from(document.querySelectorAll('button, [role="button"]'))
-    .map(el => ({ el, label: (el.textContent || '').trim() }))
+    // Normalised exactly like collectDialogDiagnostics prints a label, so a label copied from the
+    // warning matches a button whose text spans elements or lines. Inline: this runs in the page.
+    .map(el => ({
+      el,
+      label: (el.textContent || '')
+        // eslint-disable-next-line no-control-regex
+        .replace(/[\x00-\x1F\x7F]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim(),
+    }))
     .filter(c => isVisible(c.el) && labels.includes(c.label));
+  // An operator label carries no heading check, so it has to sit inside a dialog at least: matched
+  // page-wide, the same word on any other button would be clicked, and every click counts toward the
+  // limit that takes a ready session to action_required. Same bounded walk and dialog markers as
+  // collectDialogDiagnostics, which is where operators read the label from.
+  const insideDialog = (el: Element): boolean => {
+    let scope: Element | null = el.parentElement;
+    for (let depth = 0; depth < 12 && scope; depth++, scope = scope.parentElement) {
+      if (scope.getAttribute('role') === 'dialog' || scope.getAttribute('aria-modal') === 'true') return true;
+    }
+    return false;
+  };
   for (const { el, label } of candidates.reverse()) {
     if (headingOptional.has(label)) {
+      if (!insideDialog(el)) continue;
       (el as HTMLElement).click();
       return { modalPresent: true, dismissed: true };
     }
@@ -115,9 +149,11 @@ export function collectDialogDiagnostics(): Array<{ heading: string | null; butt
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, max);
+  // Rendered size only: display: none leaves no box, while offsetParent is also null for a position: fixed element,
+  // which is how modal layers are commonly drawn.
   const isVisible = (el: Element): boolean => {
     const rect = (el as HTMLElement).getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0 && (el as HTMLElement).offsetParent !== null;
+    return rect.width > 0 && rect.height > 0;
   };
   // Association walks UP from the candidate, bounded, so a heading or button anywhere on the page
   // is never attributed to a dialog it merely shares a distant ancestor with.
@@ -158,10 +194,11 @@ const ONBOARDING_MODAL_INTERVAL_MS = 5_000;
 const ONBOARDING_MODAL_MAX_LIFETIME_MS = 5 * 60_000;
 const ONBOARDING_MODAL_PROBE_TIMEOUT_MS = 5_000;
 // Clicking Continue dismisses the modal, so one click is the normal case and the next tick finds
-// nothing. Repeated clicks mean the click is not landing — the only evidence that actually justifies
-// asking a human to intervene. Five, not three: a multi-step "What's new" flow is clicked through
-// one screen per tick, and three screens inside one watcher run must not read as a stuck modal.
-// Five failed clicks still trips in ~25s — far inside the lifetime cap and the ~5m unlink deadline.
+// nothing. A modal that is still there after repeated clicks means the click is not landing: the only
+// evidence that actually justifies asking a human to intervene. Five, not three: a multi-step "What's
+// new" flow is clicked through one screen per tick, and three screens inside one watcher run must not
+// read as a stuck modal. The click that follows five clicks which left the modal in place trips it, in
+// ~30s: far inside the lifetime cap and the ~5m unlink deadline.
 const ONBOARDING_MODAL_MAX_DISMISS_CLICKS = 5;
 
 /**
@@ -190,17 +227,25 @@ export class WwebjsOnboardingWatcher {
   // Self-rescheduling setTimeout so a hung probe can't stall the loop; cleared on teardown exactly
   // like the reconcile timer.
   private onboardingWatcherTimer: ReturnType<typeof setTimeout> | null = null;
+  private onboardingProbeTimer: ReturnType<typeof setTimeout> | null = null;
+  private cancelActiveProbe: (() => void) | null = null;
+  private onboardingStopGeneration = 0;
   private onboardingWatcherStartedAt = 0;
   private onboardingWatcherStarted = false;
-  // How many times we have clicked the modal's Continue button. Not reset by clear(): it counts for
-  // the engine's lifetime, which is what makes "the click is not landing" detectable.
+  // How many times we have clicked the modal's Continue button over the engine's lifetime, for the logs.
   private onboardingDismissClicks = 0;
+  // The clicks since a probe last found the modal gone. A click that dismisses the modal is followed by a probe that
+  // finds nothing, so this only grows while a modal is still there after each click: a stuck one, or one more screen of
+  // a flow. A flow of more screens than the limit therefore trips it, which a person must still click through. Not
+  // reset by clear().
+  private onboardingClickRun = 0;
   // Dialog signatures the watcher already warned about (#1072 follow-up). A signature is the
   // serialized diagnostics of what is on screen, so the warn fires once per DISTINCT unrecognised
   // dialog instead of once per 5s tick. Dies with the engine, exactly like the watcher itself.
   private onboardingDialogSignatures = new Set<string>();
   // Probe ticks run, for the lifetime-cap summary line.
   private onboardingProbes = 0;
+  private onboardingProbeInFlight = false;
 
   constructor(private readonly host: WwebjsOnboardingWatcherHost) {}
 
@@ -262,10 +307,18 @@ export class WwebjsOnboardingWatcher {
   }
 
   clearOnboardingWatcher(): void {
+    this.onboardingStopGeneration += 1;
     if (this.onboardingWatcherTimer) {
       clearTimeout(this.onboardingWatcherTimer);
       this.onboardingWatcherTimer = null;
     }
+    if (this.onboardingProbeTimer) {
+      clearTimeout(this.onboardingProbeTimer);
+      this.onboardingProbeTimer = null;
+    }
+    const cancel = this.cancelActiveProbe;
+    this.cancelActiveProbe = null;
+    cancel?.();
     this.onboardingWatcherStartedAt = 0;
   }
 
@@ -275,8 +328,17 @@ export class WwebjsOnboardingWatcher {
    * ACTION_REQUIRED transition. A rejected evaluate is NOT an operator signal — see the catch.
    */
   private async dismissOnboardingModalIfNeeded(): Promise<void> {
+    if (this.onboardingProbeInFlight) return;
     const client = this.host.getClient();
     if (!client) return;
+    const generation = this.onboardingStopGeneration;
+    const isActive = (): boolean =>
+      generation === this.onboardingStopGeneration &&
+      !this.host.isTearingDown() &&
+      !this.host.isDisconnectReported() &&
+      this.host.getStatus() === EngineStatus.READY;
+    if (!isActive()) return;
+    this.onboardingProbeInFlight = true;
     this.onboardingProbes += 1;
     const page = (
       client as unknown as {
@@ -289,18 +351,35 @@ export class WwebjsOnboardingWatcher {
     const labels = resolveOnboardingContinueLabels();
     const headingOptionalFor = labels.filter(label => label !== ONBOARDING_DEFAULT_CONTINUE_LABEL);
 
-    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const runBounded = async <T>(promise: Promise<T> | undefined, label: string): Promise<T | undefined> => {
+      if (!promise) return undefined;
+      void promise.catch(() => undefined);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let cancel: (() => void) | undefined;
+      try {
+        return await Promise.race([
+          promise,
+          new Promise<undefined>((resolve, reject) => {
+            cancel = () => resolve(undefined);
+            this.cancelActiveProbe = cancel;
+            timer = setTimeout(() => reject(new Error(label)), ONBOARDING_MODAL_PROBE_TIMEOUT_MS);
+            timer.unref?.();
+            this.onboardingProbeTimer = timer;
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+        if (this.onboardingProbeTimer === timer) this.onboardingProbeTimer = null;
+        if (this.cancelActiveProbe === cancel) this.cancelActiveProbe = null;
+      }
+    };
+
     try {
-      const result = await Promise.race([
+      const result = await runBounded(
         page?.evaluate(probeOnboardingModal, { labels, headingOptionalFor }),
-        new Promise<never>((_, reject) => {
-          timeout = setTimeout(
-            () => reject(new Error('onboarding modal probe timed out')),
-            ONBOARDING_MODAL_PROBE_TIMEOUT_MS,
-          );
-          timeout.unref?.();
-        }),
-      ]);
+        'onboarding modal probe timed out',
+      );
+      if (!isActive()) return;
 
       // The probe found nothing to click: ask the page what dialogs ARE on screen, so a modal whose
       // title or button label the detector does not recognise is visible in the logs instead of
@@ -308,16 +387,21 @@ export class WwebjsOnboardingWatcher {
       // dispatch is deliberate: a probe that clicked (dismissed) needs no diagnostics, and an
       // absent/garbled result says the page is in no state to answer a second evaluate either.
       if (result && result.dismissed === false) {
-        const dialogs = await page?.evaluate(collectDialogDiagnostics);
+        const dialogs = await runBounded(
+          page?.evaluate(collectDialogDiagnostics),
+          'onboarding dialog diagnostics timed out',
+        );
+        if (!isActive()) return;
         if (Array.isArray(dialogs) && dialogs.length > 0) {
           const signature = JSON.stringify(dialogs);
           if (!this.onboardingDialogSignatures.has(signature)) {
             this.onboardingDialogSignatures.add(signature);
             this.host.logger.warn(
               'A visible dialog on WhatsApp Web matches neither the onboarding-modal heading nor a ' +
-                'confirm-button label. If this is the onboarding screen in an unrecognised title or ' +
-                'language, WhatsApp will unlink this companion within minutes: add its confirm-label ' +
-                'via WWEBJS_ONBOARDING_CONTINUE_LABELS, and report the heading so detection can cover it.',
+                'confirm-button label. If this is the onboarding screen in another language, add its ' +
+                'confirm-button label to WWEBJS_ONBOARDING_CONTINUE_LABELS and restart OpenWA; on a ' +
+                'newly linked account WhatsApp unlinks the companion within minutes while it stays open. ' +
+                'An English onboarding screen that is not recognised is worth reporting.',
               {
                 sessionId: this.host.config.sessionId,
                 dialogs,
@@ -328,24 +412,29 @@ export class WwebjsOnboardingWatcher {
         }
       }
 
+      // The modal is gone: whatever was clicked before did land.
+      if (result?.dismissed === false) this.onboardingClickRun = 0;
       if (!result?.dismissed) return;
+      if (!isActive()) return;
 
       // We clicked. A modal that is really dismissed is gone by the next tick, so a click here is
-      // normally a one-off. Repeated clicks mean the click is not taking effect (an overlay is
-      // swallowing it, or WhatsApp keeps re-showing the modal) — that, and only that, is evidence a
-      // human has to acknowledge it on the phone before the companion is unlinked.
+      // normally a one-off. A modal that is still there after repeated clicks means the click is not
+      // taking effect (an overlay is swallowing it, or WhatsApp keeps re-showing the modal): that, and
+      // only that, is evidence a human has to acknowledge it on the phone before the companion is unlinked.
+      const survived = this.onboardingClickRun;
+      this.onboardingClickRun += 1;
       this.onboardingDismissClicks += 1;
       this.host.logger.log('Dismissed the WhatsApp Web onboarding modal', {
         sessionId: this.host.config.sessionId,
         attempt: this.onboardingDismissClicks,
         action: 'onboarding_modal_dismissed',
       });
-      if (this.onboardingDismissClicks >= ONBOARDING_MODAL_MAX_DISMISS_CLICKS) {
+      if (survived >= ONBOARDING_MODAL_MAX_DISMISS_CLICKS) {
         this.reportActionRequired(
-          `WhatsApp is still showing its onboarding modal after ${this.onboardingDismissClicks} ` +
+          `WhatsApp is still showing its onboarding modal after ${survived} ` +
             "attempts to dismiss it. Open WhatsApp Web on the account holder's own browser and click " +
             'through the "What\'s new" screen, or the companion device will be unlinked. Then restart ' +
-            'the session (stop, then start) — acknowledging the modal does not return it to ready on its own.',
+            'the session (stop, then start). Acknowledging the modal does not return it to ready on its own.',
         );
       }
     } catch {
@@ -359,7 +448,7 @@ export class WwebjsOnboardingWatcher {
         action: 'onboarding_modal_probe_skipped',
       });
     } finally {
-      if (timeout) clearTimeout(timeout);
+      this.onboardingProbeInFlight = false;
     }
   }
 

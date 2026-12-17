@@ -10,12 +10,15 @@ import com.rmyndharis.openwa.model.PairingCodeResponse;
 import com.rmyndharis.openwa.model.QrCodeResponse;
 import com.rmyndharis.openwa.model.RequestPairingCodeRequest;
 import com.rmyndharis.openwa.model.SessionConfig;
+import com.rmyndharis.openwa.model.SessionProxy;
 import com.rmyndharis.openwa.model.SessionResponse;
 import com.rmyndharis.openwa.model.SessionStatsOverview;
 import com.rmyndharis.openwa.model.SetOwnPresenceRequest;
 import com.rmyndharis.openwa.model.SuccessResult;
 import com.rmyndharis.openwa.model.UpdateSessionConfigRequest;
+import com.rmyndharis.openwa.model.UpdateSessionProxyRequest;
 import java.util.List;
+import java.util.Map;
 
 /** Sessions resource — lifecycle management for WhatsApp sessions. */
 public final class SessionsResource {
@@ -42,12 +45,28 @@ public final class SessionsResource {
     }
 
     /**
-     * Update a RUNNING session's configuration. Takes effect without re-linking the account — all
-     * three fields were fixed at creation before this route existed.
+     * Update a session's configuration, in any state, without a restart or re-linking the account.
+     * {@code autoRejectCalls} and {@code linkPreview} apply immediately; {@code maxReconnectAttempts}
+     * and {@code reconnectBaseDelay} apply on the next start.
      */
     public SessionConfig updateConfig(String id, UpdateSessionConfigRequest body) {
         return client.request(
                 HttpMethod.PATCH, "/api/sessions/" + encodeSegment(id) + "/config", null, body, SessionConfig.class);
+    }
+
+    /** Read a session's masked proxy configuration (credentials never returned). */
+    public SessionProxy getProxy(String id) {
+        return client.request(
+                HttpMethod.GET, "/api/sessions/" + encodeSegment(id) + "/proxy", null, null, SessionProxy.class);
+    }
+
+    /**
+     * Update per-session proxy settings. No restart is performed — changes apply on the next start.
+     * Send {@code proxyUrl: null} to clear the proxy. Requires an unscoped ADMIN key.
+     */
+    public SessionProxy updateProxy(String id, UpdateSessionProxyRequest body) {
+        return client.request(
+                HttpMethod.PATCH, "/api/sessions/" + encodeSegment(id) + "/proxy", null, body, SessionProxy.class);
     }
 
     /** Get a single session by id. */
@@ -55,19 +74,37 @@ public final class SessionsResource {
         return client.request(HttpMethod.GET, "/api/sessions/" + encodeSegment(id), null, null, SessionResponse.class);
     }
 
-    /** Create a new session. Requires an OPERATOR-level key. */
+    /** Create a new session. Requires an OPERATOR-level key; setting proxyUrl requires an ADMIN key. */
     public SessionResponse create(CreateSessionRequest body) {
         return client.request(HttpMethod.POST, "/api/sessions", null, body, SessionResponse.class);
     }
 
-    /** Delete a session. Requires an OPERATOR-level key. */
+    /**
+     * Delete a session. Requires an OPERATOR-level key. Throws on HTTP {@code 503}, deleting
+     * nothing, while the node that holds the session's stored credentials cannot be reached; retry
+     * later, or start the session with {@code relink = true}, then delete it.
+     */
     public void delete(String id) {
         client.requestVoid(HttpMethod.DELETE, "/api/sessions/" + encodeSegment(id), null, null);
     }
 
     /** Start a session and initialize the WhatsApp connection. */
     public SessionResponse start(String id) {
-        return client.request(HttpMethod.POST, "/api/sessions/" + encodeSegment(id) + "/start", null, null, SessionResponse.class);
+        return start(id, null);
+    }
+
+    /**
+     * Start a session and initialize the WhatsApp connection.
+     *
+     * @param relink pass {@code true} to start fresh QR pairing on this node when stored
+     *     credentials belong to another node and are unavailable locally
+     */
+    public SessionResponse start(String id, Boolean relink) {
+        String path = "/api/sessions/" + encodeSegment(id) + "/start";
+        if (relink == null) {
+            return client.request(HttpMethod.POST, path, null, null, SessionResponse.class);
+        }
+        return client.request(HttpMethod.POST, path, Map.of("relink", relink), null, SessionResponse.class);
     }
 
     /**
@@ -92,13 +129,21 @@ public final class SessionsResource {
      * operation did not complete (no send, no acknowledgement, timeout/transport error, or local
      * cleanup failure); {@code phone} is cleared and no success audit is written. Start the session
      * again and retry the logout; do not assume the retry reconnects automatically or lands in a
-     * guaranteed QR state.
+     * guaranteed QR state. On Baileys, a session with no linked device throws on HTTP {@code 409}
+     * instead: it was stopped locally, {@code phone} is cleared and no success audit is written.
+     * Start it to link a device, or delete it; retrying the logout cannot help.
      */
     public SessionResponse logout(String id) {
         return client.request(HttpMethod.POST, "/api/sessions/" + encodeSegment(id) + "/logout", null, null, SessionResponse.class);
     }
 
-    /** Force-kill a stuck session (SIGKILL + teardown). */
+    /**
+     * Force-kill a stuck session (SIGKILL + teardown). Throws with HTTP 502 and {@code code()}
+     * {@code SESSION_FORCE_KILL_INCOMPLETE} when the session was stopped locally but the
+     * force-destroy threw or timed out, so the engine process may still be running; the status is
+     * settled to {@code disconnected} and a retry answers 400 because no engine is left to kill.
+     * Restart the node to reap a leaked process.
+     */
     public SessionResponse forceKill(String id) {
         return client.request(HttpMethod.POST, "/api/sessions/" + encodeSegment(id) + "/force-kill", null, null, SessionResponse.class);
     }
@@ -108,7 +153,10 @@ public final class SessionsResource {
         return client.request(HttpMethod.GET, "/api/sessions/" + encodeSegment(id) + "/qr", null, null, QrCodeResponse.class);
     }
 
-    /** Request an 8-character pairing code for phone-based login. */
+    /**
+     * Request an 8-character pairing code for phone-based login. On whatsapp-web.js, never request one for a
+     * number that already has a linked session: WhatsApp can revoke that device. Link it by QR instead.
+     */
     public PairingCodeResponse requestPairingCode(String id, RequestPairingCodeRequest body) {
         return client.request(HttpMethod.POST, "/api/sessions/" + encodeSegment(id) + "/pairing-code", null, body, PairingCodeResponse.class);
     }

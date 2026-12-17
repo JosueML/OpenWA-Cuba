@@ -1,4 +1,5 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
+import { dropIndexIfExists } from '../pg-schema-ddl';
 
 /**
  * Enforces one row per (sessionId, waMessageId) on `messages` (issue #464): the engine can re-fire
@@ -15,10 +16,10 @@ export class AddMessagesWaMessageIdUnique1781300000000 implements MigrationInter
 
   public async up(queryRunner: QueryRunner): Promise<void> {
     if (queryRunner.dataSource.options.type === 'postgres') {
-      // The runtime 'data' pool carries a statement_timeout (app.module.ts) and migrations run on it at
-      // boot. Lift it for THIS transaction so the dedup DELETE / CREATE UNIQUE INDEX over the hot messages
-      // table is never aborted mid-flight. SET LOCAL is transaction-scoped (auto-reverts at COMMIT) and is
-      // a no-op everywhere else — SQLite rejects it syntactically, hence the guard.
+      // Boot and CLI migrations run on a pool without the runtime statement_timeout (pg-boot-migrations.ts);
+      // this guards the dedup DELETE / CREATE UNIQUE INDEX over the hot messages table against a role- or
+      // database-level default aborting it mid-flight. SET LOCAL is transaction-scoped (auto-reverts at
+      // COMMIT); SQLite rejects it syntactically, hence the guard.
       await queryRunner.query('SET LOCAL statement_timeout = 0');
     }
     if (!(await queryRunner.hasTable('messages'))) return;
@@ -30,14 +31,14 @@ export class AddMessagesWaMessageIdUnique1781300000000 implements MigrationInter
         `ORDER BY m2."createdAt" ASC, m2."id" ASC LIMIT 1)`,
     );
 
-    await queryRunner.query(`DROP INDEX IF EXISTS "IDX_messages_sessionId_waMessageId"`);
+    await dropIndexIfExists(queryRunner, 'IDX_messages_sessionId_waMessageId');
     await queryRunner.query(
       `CREATE UNIQUE INDEX IF NOT EXISTS "UQ_messages_sessionId_waMessageId" ON "messages" ("sessionId", "waMessageId")`,
     );
   }
 
   public async down(queryRunner: QueryRunner): Promise<void> {
-    await queryRunner.query(`DROP INDEX IF EXISTS "UQ_messages_sessionId_waMessageId"`);
+    await dropIndexIfExists(queryRunner, 'UQ_messages_sessionId_waMessageId');
     await queryRunner.query(
       `CREATE INDEX IF NOT EXISTS "IDX_messages_sessionId_waMessageId" ON "messages" ("sessionId", "waMessageId")`,
     );
