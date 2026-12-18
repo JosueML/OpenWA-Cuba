@@ -174,12 +174,18 @@ RUN apt-get update -o Acquire::Retries=3 && apt-get upgrade -y -o Acquire::Retri
 # apt-key, whose awk advances on the blank armor separator line, so a CR there yields an empty
 # keyring and NO_PUBKEY 7FCC7D46ACCC4CF8. The `.gitattributes` rule keeps fresh clones on LF; the
 # strip below repairs the Windows clones already on disk, which that rule cannot reach.
+# INSTALL_PG_CLIENT=false skips this layer (and its apt.postgresql.org fetch) for hosts that cannot
+# reach that mirror. The image then has no pg_dump/psql, so the in-container PostgreSQL backup and
+# restore runbook is unavailable; SQLite deployments do not need it.
+ARG INSTALL_PG_CLIENT=true
 COPY scripts/pgdg-ACCC4CF8.asc /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
-RUN sed -i 's/\r$//' /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
-    && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] \
+RUN if [ "$INSTALL_PG_CLIENT" = "true" ]; then \
+      sed -i 's/\r$//' /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+      && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] \
 http://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" > /etc/apt/sources.list.d/pgdg.list \
-    && apt-get update -o Acquire::Retries=3 && apt-get install -y -o Acquire::Retries=3 --no-install-recommends postgresql-client-17 \
-    && rm -rf /var/lib/apt/lists/*
+      && apt-get update -o Acquire::Retries=3 && apt-get install -y -o Acquire::Retries=3 --no-install-recommends postgresql-client-17 \
+      && rm -rf /var/lib/apt/lists/*; \
+    fi
 
 # Keep puppeteer's postinstall from downloading a browser (the --ignore-scripts install below
 # already skips it; amd64 downloads its pinned build explicitly further down)
